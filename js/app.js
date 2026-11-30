@@ -1,5 +1,6 @@
 // 環島共筆 — 自架版主程式
 import { firebaseConfig } from './firebase-config.js';
+import { EXP_CATS, SPLIT_MODES, rateOf, expenseShares, balances, settle } from './split.js';
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
 import {
   getAuth, onAuthStateChanged, signInWithPopup, signInWithRedirect, GoogleAuthProvider, signOut
@@ -235,7 +236,7 @@ async function createTrip(title) {
 }
 const memberInfo = () => ({ name: (me.displayName || '旅人').slice(0, 60), photo: (me.photoURL || '').slice(0, 500), lastSeen: serverTimestamp() });
 async function deleteTrip(id) {
-  for (const sub of ['places', 'members']) {
+  for (const sub of ['places', 'expenses', 'members']) {
     const snap = await getDocs(collection(db, 'trips', id, sub));
     const docs = sub === 'members' ? snap.docs.filter(d => d.id !== me.uid).concat(snap.docs.filter(d => d.id === me.uid)) : snap.docs;
     for (let i = 0; i < docs.length; i += 400) {
@@ -301,9 +302,11 @@ function viewJoin(id, data) {
     h('div', { style: 'display:flex;gap:8px;justify-content:center;flex-wrap:wrap' }, btn, h('a', { class: 'btn', href: '#/' }, '先不要')))));
 }
 function normTrip(t) {
-  const dm = {};
+  const dm = {}, rates = {};
   if (t.dayModes && typeof t.dayModes === 'object') for (const [k, v] of Object.entries(t.dayModes)) if (MODES[v]) dm[k] = v;
+  if (t.rates && typeof t.rates === 'object') for (const [k, v] of Object.entries(t.rates)) if (/^[A-Z]{3}$/.test(k) && k !== 'TWD' && +v > 0) rates[k] = +v;
   return {
+    rates,
     title: typeof t.title === 'string' && t.title.trim() ? t.title : '未命名行程',
     startDate: /^\d{4}-\d{2}-\d{2}$/.test(t.startDate || '') ? t.startDate : '',
     days: Math.min(14, Math.max(1, Math.round(+t.days || 3))),
@@ -323,6 +326,23 @@ function normPlace(p) {
     note: String(p.note || '').slice(0, 1000), by: typeof p.by === 'string' ? p.by : '', createdAt: +p.createdAt || 0
   };
 }
+function normExpense(e) {
+  if (!e || typeof e !== 'object') return null;
+  const amount = +e.amount;
+  if (!(amount > 0) || typeof e.payer !== 'string' || !e.payer) return null;
+  const parts = {};
+  if (e.parts && typeof e.parts === 'object') for (const [k, v] of Object.entries(e.parts)) if (+v > 0) parts[k] = +v;
+  if (!Object.keys(parts).length) return null;
+  return {
+    kind: e.kind === 'transfer' ? 'transfer' : 'expense',
+    title: String(e.title || '').slice(0, 60), amount,
+    currency: /^[A-Z]{3}$/.test(e.currency || '') ? e.currency : 'TWD',
+    payer: e.payer, splitMode: SPLIT_MODES[e.splitMode] ? e.splitMode : 'equal', parts,
+    day: Math.max(0, Math.min(14, Math.round(+e.day || 0))), placeId: typeof e.placeId === 'string' ? e.placeId.slice(0, 40) : '',
+    cat: EXP_CATS.includes(e.cat) ? e.cat : '其他', note: String(e.note || '').slice(0, 500),
+    by: typeof e.by === 'string' ? e.by : '', createdAt: +e.createdAt || 0
+  };
+}
 
 /* ---------- planner skeleton ---------- */
 function buildPlanner(id) {
@@ -330,7 +350,8 @@ function buildPlanner(id) {
     id, trip: null, tripLoaded: false, places: new Map(), placesLoaded: false, members: new Map(),
     selDay: 'all', selPlace: null, expanded: null, confirmDel: null, preview: null, clickMode: null,
     tab: 'plan', results: [], searching: false, searchErr: '', lastQ: '', addTarget: 0,
-    routes: new Map(), routePending: new Set(), fitted: false, subs: [], sch: null
+    routes: new Map(), routePending: new Set(), fitted: false, subs: [], sch: null,
+    view: 'map', expenses: new Map(), expensesLoaded: false, expForm: null, expCat: 'all', confirmExp: null
   };
   const titleIn = h('input', { id: 'tripTitle', class: 'title-input', maxlength: 40, 'aria-label': '行程名稱' });
   titleIn.addEventListener('change', () => { const v = titleIn.value.trim(); if (v && v !== T.trip.title) writeTrip({ title: v }); else titleIn.value = T.trip.title; });
@@ -346,12 +367,18 @@ function buildPlanner(id) {
     h('div', { class: 'board' },
       h('section', { class: 'mapbox', 'aria-label': '地圖' },
         h('div', { id: 'map' }), h('div', { class: 'day-chips', id: 'dayChips' }),
-        h('div', { class: 'banner', id: 'banner', hidden: true }), h('div', { class: 'card', id: 'card', hidden: true })),
+        h('div', { class: 'banner', id: 'banner', hidden: true }), h('div', { class: 'card', id: 'card', hidden: true }),
+        h('div', { class: 'cal', id: 'cal', hidden: true }),
+        h('div', { class: 'viewtog', role: 'group', 'aria-label': '切換地圖或行事曆' },
+          h('button', { id: 'view-map', type: 'button', onclick: () => setView('map') }, '地圖'),
+          h('button', { id: 'view-cal', type: 'button', onclick: () => setView('cal') }, '行事曆'))),
       h('aside', { class: 'side' },
         h('div', { class: 'tabs', role: 'tablist' },
           h('button', { id: 'tab-plan', role: 'tab', type: 'button', onclick: () => { T.tab = 'plan'; renderAll(); } }, '行程手帳'),
-          h('button', { id: 'tab-find', role: 'tab', type: 'button', onclick: () => { T.tab = 'find'; renderAll(); setTimeout(() => searchIn.focus(), 0); } }, '找地點')),
+          h('button', { id: 'tab-find', role: 'tab', type: 'button', onclick: () => { T.tab = 'find'; renderAll(); setTimeout(() => searchIn.focus(), 0); } }, '找地點'),
+          h('button', { id: 'tab-split', role: 'tab', type: 'button', onclick: () => { T.tab = 'split'; renderAll(); } }, '分帳')),
         h('div', { class: 'pane', id: 'planPane', role: 'tabpanel' }),
+        h('div', { class: 'pane', id: 'splitPane', role: 'tabpanel', hidden: true }),
         h('div', { class: 'pane', id: 'findPane', role: 'tabpanel', hidden: true },
           searchForm,
           h('div', { class: 'addto' }, h('label', { for: 'addTarget' }, '加入到'), h('select', { id: 'addTarget', onchange: e => { T.addTarget = +e.target.value; } }),
@@ -371,8 +398,15 @@ function buildPlanner(id) {
   }, e => { if (T) toast(errMsg(e)); }));
   T.subs.push(onSnapshot(collection(db, 'trips', id, 'members'), snap => {
     if (!T) return;
-    T.members = new Map(snap.docs.map(d => [d.id, d.data()])); renderCrew(); if (T.sch) preserveFocus(renderPlan);
+    T.members = new Map(snap.docs.map(d => [d.id, d.data()])); renderCrew(); if (T.sch) preserveFocus(() => { renderPlan(); renderSplit(); renderCal(); });
   }, () => {}));
+  T.subs.push(onSnapshot(collection(db, 'trips', id, 'expenses'), snap => {
+    if (!T) return;
+    const m = new Map();
+    for (const d of snap.docs) { const e = normExpense(d.data()); if (e) m.set(d.id, e); }
+    T.expenses = m; T.expensesLoaded = true;
+    renderAll(true);
+  }, e => { if (T) { T.expensesLoaded = true; toast(errMsg(e)); renderAll(true); } }));
   startHeartbeat(id);
 }
 
@@ -748,7 +782,7 @@ function renderAll(fromRoute) {
   preserveFocus(() => {
     const ti = $('#tripTitle'); if (ti && document.activeElement !== ti) ti.value = T.trip.title;
     document.title = T.trip.title + '・環島共筆';
-    renderChips(); renderPlan(); renderFind(); renderCard(); renderBanner();
+    renderChips(); renderPlan(); renderFind(); renderSplit(); renderCal(); renderCard(); renderBanner(); renderTabs();
   });
   renderMarkers(); renderRoutes();
   if (!fromRoute) scheduleRoutes();
@@ -881,9 +915,7 @@ function targetOptions(sel) {
 }
 const defaultTarget = () => typeof T.selDay === 'number' ? T.selDay : Math.min(T.addTarget, T.trip.days);
 function renderFind() {
-  const tp = $('#tab-plan'), tf = $('#tab-find'); if (!tp) return;
-  tp.setAttribute('aria-selected', String(T.tab === 'plan')); tf.setAttribute('aria-selected', String(T.tab === 'find'));
-  $('#planPane').hidden = T.tab !== 'plan'; $('#findPane').hidden = T.tab !== 'find';
+  if (!$('#findPane')) return;
   const at = $('#addTarget'); const tv = Math.min(T.addTarget, T.trip.days); at.textContent = ''; at.append(...targetOptions(tv)); at.value = String(tv);
   $('#searchBtn').disabled = T.searching;
   const body = $('#findBody'); body.textContent = '';
@@ -947,6 +979,384 @@ function renderBanner() {
   b.hidden = false;
 }
 
+/* ---------- tabs & view ---------- */
+function renderTabs() {
+  for (const k of ['plan', 'find', 'split']) {
+    const b = $('#tab-' + k), p = $('#' + k + 'Pane'); if (!b || !p) continue;
+    b.setAttribute('aria-selected', String(T.tab === k)); p.hidden = T.tab !== k;
+  }
+  const cal = T.view === 'cal';
+  $('#view-map').setAttribute('aria-pressed', String(!cal)); $('#view-cal').setAttribute('aria-pressed', String(cal));
+  $('#cal').hidden = !cal; $('#dayChips').hidden = cal;
+  if (cal) { $('#card').hidden = true; $('#banner').hidden = true; }
+}
+function setView(v) {
+  T.view = v; if (v === 'cal') { T.clickMode = null; T.preview = null; }
+  renderAll(true);
+  if (v === 'map' && map) setTimeout(() => map.invalidateSize(), 0);
+}
+
+/* ---------- 分帳 ---------- */
+const expRef = eid => doc(db, 'trips', T.id, 'expenses', eid);
+const fmtNT = n => 'NT$' + Math.round(n).toLocaleString('zh-TW');
+const fmtNum = n => (+n).toLocaleString('zh-TW', { maximumFractionDigits: 2 });
+const fmtOrig = e => e.currency === 'TWD' ? fmtNT(e.amount) : `${e.currency} ${fmtNum(e.amount)}`;
+const CUR_HINTS = ['JPY', 'USD', 'EUR', 'KRW', 'HKD', 'CNY', 'THB', 'SGD', 'MYR', 'VND', 'GBP', 'AUD'];
+// 用在結算文字、備份檔：要真名，不要「你」
+function realName(uid) {
+  const m = T.members.get(uid);
+  if (m && m.name) return m.name;
+  if (uid === me.uid) return me.displayName || '我';
+  return '已離開的旅伴';
+}
+const shortName = uid => uid === me.uid ? '你' : realName(uid);
+// 分帳的人＝目前行程成員；舊支出裡已離開的人也列出來，差額才對得上
+function splitPeople() {
+  const set = new Set(T.trip.members);
+  for (const e of T.expenses.values()) { set.add(e.payer); Object.keys(e.parts).forEach(u => set.add(u)); }
+  return [...set].sort((a, b) => (a === me.uid ? -1 : b === me.uid ? 1 : T.trip.members.includes(b) - T.trip.members.includes(a)));
+}
+function expTWD(e) { const r = rateOf(e.currency, T.trip.rates); return r == null ? null : e.amount * r; }
+function daySpend(d) {
+  let s = 0;
+  for (const e of T.expenses.values()) if (e.kind === 'expense' && (e.day <= T.trip.days ? e.day : 0) === d) { const v = expTWD(e); if (v != null) s += v; }
+  return s;
+}
+function writeExpense(eid, data) {
+  T.expenses.set(eid, data);
+  return setDoc(expRef(eid), data).catch(e => toast(errMsg(e)));
+}
+function deleteExpense(eid) {
+  T.expenses.delete(eid); T.confirmExp = null;
+  deleteDoc(expRef(eid)).catch(e => toast(errMsg(e)));
+  renderAll(true);
+}
+function newDraft() {
+  const ppl = T.trip.members;
+  return {
+    id: null, title: '', amount: '', currency: 'TWD', payer: me.uid, splitMode: 'equal',
+    inc: Object.fromEntries(ppl.map(u => [u, true])), vals: {},
+    day: typeof T.selDay === 'number' ? T.selDay : 0, placeId: '', cat: '餐飲', note: ''
+  };
+}
+function draftFrom(eid, e) {
+  return {
+    id: eid, title: e.title, amount: String(e.amount), currency: e.currency, payer: e.payer, splitMode: e.splitMode,
+    inc: Object.fromEntries(Object.keys(e.parts).map(u => [u, true])),
+    vals: Object.fromEntries(Object.entries(e.parts).map(([u, v]) => [u, String(v)])),
+    day: e.day, placeId: e.placeId, cat: e.cat, note: e.note
+  };
+}
+function openExpense(eid) {
+  const e = eid && T.expenses.get(eid);
+  T.expForm = e ? draftFrom(eid, e) : newDraft(); T.tab = 'split'; renderAll(true);
+  setTimeout(() => { const f = $('#expForm'); if (f) { f.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); const t = $('#exp-title'); if (t && !eid) t.focus(); } }, 0);
+}
+// 草稿 → 要寫入的 parts；不合法時回傳錯誤訊息字串
+function draftParts(f) {
+  const amt = +f.amount;
+  const ppl = Object.keys(f.inc).filter(u => f.inc[u]);
+  if (f.splitMode === 'equal') return ppl.length ? Object.fromEntries(ppl.map(u => [u, 1])) : '請至少勾選一個要分的人';
+  const parts = {};
+  for (const u of ppl) { const v = +f.vals[u]; if (v > 0) parts[u] = Math.round(v * 100) / 100; }
+  if (!Object.keys(parts).length) return f.splitMode === 'amount' ? '請填每個人要分的金額' : '請填每個人的份數';
+  if (f.splitMode === 'amount') {
+    const sum = Object.values(parts).reduce((s, v) => s + v, 0);
+    if (Math.abs(sum - amt) > 0.009) return `各人金額加起來是 ${fmtNum(sum)}，跟總額 ${fmtNum(amt)} 不一樣`;
+  }
+  return parts;
+}
+function saveExpense() {
+  const f = T.expForm; if (!f) return;
+  const title = f.title.trim(), amount = Math.round(+f.amount * 100) / 100;
+  if (!title) { toast('請填寫這筆花在什麼'); return; }
+  if (!(amount > 0) || amount > 1e8) { toast('請填寫正確的金額'); return; }
+  if (rateOf(f.currency, T.trip.rates) == null) { toast(`還沒設定 ${f.currency} 的匯率`); return; }
+  const parts = draftParts(f);
+  if (typeof parts === 'string') { toast(parts); return; }
+  const old = f.id && T.expenses.get(f.id);
+  const data = normExpense({
+    kind: 'expense', title, amount, currency: f.currency, payer: f.payer, splitMode: f.splitMode, parts,
+    day: Math.min(f.day, T.trip.days), placeId: T.places.has(f.placeId) ? f.placeId : '', cat: f.cat, note: f.note.trim(),
+    by: old ? old.by : me.uid, createdAt: old ? old.createdAt : Date.now()
+  });
+  const eid = f.id || doc(collection(db, 'trips', T.id, 'expenses')).id;
+  writeExpense(eid, data);
+  T.expForm = null; toast(old ? '已更新' : `已記下「${title}」`); renderAll(true);
+}
+function markPaid(t) {
+  const eid = doc(collection(db, 'trips', T.id, 'expenses')).id;
+  writeExpense(eid, normExpense({
+    kind: 'transfer', title: '還款', amount: t.amount, currency: 'TWD', payer: t.from, splitMode: 'amount',
+    parts: { [t.to]: t.amount }, day: 0, placeId: '', cat: '其他', note: '', by: me.uid, createdAt: Date.now()
+  }));
+  toast(`已記下 ${shortName(t.from)} → ${shortName(t.to)} ${fmtNT(t.amount)}`); renderAll(true);
+}
+function settleText(bal, plan) {
+  const lines = [`【${T.trip.title}】分帳結算`, `總花費 ${fmtNT(bal.total)}`, ''];
+  for (const r of bal.rows) lines.push(`・${realName(r.uid)}：實付 ${fmtNT(r.paid)}，應付 ${fmtNT(r.owed)}`);
+  lines.push('', plan.length ? '要轉帳：' : '大家都結清了！');
+  for (const t of plan) lines.push(`${realName(t.from)} → ${realName(t.to)}　${fmtNT(t.amount)}`);
+  if (bal.missing.length) lines.push('', `※ ${bal.missing.join('、')} 還沒設定匯率，相關支出沒算進去`);
+  return lines.join('\n');
+}
+function renderSplit() {
+  const pane = $('#splitPane'); if (!pane) return; pane.textContent = '';
+  if (!T.expensesLoaded) { pane.append(h('div', { class: 'note' }, '正在讀取帳目…')); return; }
+  const all = [...T.expenses.entries()];
+  const bal = balances(all.map(([, e]) => e), T.trip.rates, splitPeople());
+  const plan = settle(bal.rows);
+  const spends = all.filter(([, e]) => e.kind === 'expense');
+
+  // 總覽
+  const sum = h('section', { class: 'split-sum' },
+    h('div', { class: 'split-total' }, h('span', {}, '總花費'), h('b', {}, fmtNT(bal.total)),
+      h('small', {}, `${spends.length} 筆・${bal.rows.length} 人${bal.rows.length ? `・平均 ${fmtNT(bal.total / Math.max(1, T.trip.members.length))}` : ''}`)),
+    h('button', { class: 'btn primary', type: 'button', onclick: () => openExpense(null) }, '＋ 記一筆'));
+  pane.append(sum);
+  if (bal.missing.length) pane.append(h('div', { class: 'note warn' }, `${bal.missing.join('、')} 還沒設定匯率，這些支出暫時沒算進去。到下方「匯率」設定。`));
+  if (T.expForm) pane.append(expenseForm());
+
+  if (bal.rows.length) {
+    pane.append(h('h2', { class: 'section-h' }, '每個人'));
+    pane.append(h('ul', { class: 'bal' }, bal.rows.map(r => {
+      const m = T.members.get(r.uid) || {}, net = Math.round(r.net);
+      return h('li', {},
+        avatar(m.photo, realName(r.uid)),
+        h('span', { class: 'bal-name' }, h('b', {}, shortName(r.uid)), h('small', {}, `實付 ${fmtNT(r.paid)}・應付 ${fmtNT(r.owed)}`)),
+        h('span', { class: 'bal-net ' + (net > 0 ? 'pos' : net < 0 ? 'neg' : '') }, net > 0 ? `應收 ${fmtNT(net)}` : net < 0 ? `應付 ${fmtNT(-net)}` : '結清'));
+    })));
+  }
+
+  // 結算
+  pane.append(h('h2', { class: 'section-h' }, '結算建議'));
+  if (!plan.length) pane.append(h('div', { class: 'note' }, spends.length ? '大家都結清了 🎉' : '記下第一筆花費後，這裡會算出誰該轉給誰。'));
+  else {
+    pane.append(h('ul', { class: 'settle' }, plan.map(t => h('li', {},
+      h('span', { class: 'who' }, h('b', {}, shortName(t.from)), h('span', { class: 'arrow', 'aria-label': '轉給' }, '→'), h('b', {}, shortName(t.to))),
+      h('b', { class: 'amt' }, fmtNT(t.amount)),
+      h('button', { class: 'btn small mint', type: 'button', onclick: () => markPaid(t) }, '標記已還')))));
+    pane.append(h('p', { class: 'credit' }, `用最少的轉帳次數結清（${plan.length} 筆），金額四捨五入到元。按「標記已還」會記成一筆還款。`));
+  }
+  if (spends.length) pane.append(h('div', { class: 'backup' }, h('button', { class: 'btn small', type: 'button', onclick: () => copyToClipboard(settleText(bal, plan), '已複製結算結果，可以貼到 LINE') }, '複製結算結果')));
+
+  // 分類統計
+  if (spends.length) {
+    const byCat = new Map(EXP_CATS.map(c => [c, 0]));
+    for (const [, e] of spends) { const v = expTWD(e); if (v != null) byCat.set(e.cat, byCat.get(e.cat) + v); }
+    const max = Math.max(...byCat.values(), 1);
+    pane.append(h('h2', { class: 'section-h' }, '花在哪裡'));
+    pane.append(h('ul', { class: 'catbars' }, [...byCat.entries()].filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]).map(([c, v]) =>
+      h('li', {}, h('span', { class: 'cat-l' }, c), h('span', { class: 'bar' }, h('i', { style: `width:${(v / max * 100).toFixed(1)}%;background:${catColor(c)}` })),
+        h('span', { class: 'cat-v' }, `${fmtNT(v)}・${Math.round(v / bal.total * 100)}%`)))));
+  }
+
+  // 明細
+  pane.append(h('h2', { class: 'section-h' }, '明細'));
+  if (spends.length) {
+    const chip = (v, label) => h('button', { type: 'button', class: 'chip small', 'aria-pressed': String(T.expCat === v), onclick: () => { T.expCat = v; renderAll(true); } }, label);
+    pane.append(h('div', { class: 'catfilter' }, chip('all', '全部'), EXP_CATS.filter(c => spends.some(([, e]) => e.cat === c)).map(c => chip(c, c))));
+  }
+  const shown = spends.filter(([, e]) => T.expCat === 'all' || e.cat === T.expCat);
+  if (!shown.length) pane.append(h('div', { class: 'note' }, spends.length ? '這個分類沒有支出。' : '還沒有任何支出。'));
+  const groups = [];
+  for (let d = 1; d <= T.trip.days; d++) groups.push(d);
+  groups.push(0);
+  for (const d of groups) {
+    const items = shown.filter(([, e]) => (e.day <= T.trip.days ? e.day : 0) === d).sort((a, b) => b[1].createdAt - a[1].createdAt);
+    if (!items.length) continue;
+    const sub = items.reduce((s, [, e]) => s + (expTWD(e) || 0), 0);
+    pane.append(h('section', { class: 'day exp-day', style: `--dc:${dayColor(d)}` },
+      h('div', { class: 'day-head' }, h('span', { class: 'day-title' }, h('span', { class: 'sw' }), d ? `第 ${d} 天` : '不分天', d && dayDate(d) ? h('small', {}, dayDate(d)) : null),
+        h('span', { class: 'exp-sub' }, fmtNT(sub))),
+      h('ul', { class: 'exps' }, items.map(([eid, e]) => expRow(eid, e)))));
+  }
+
+  // 還款紀錄
+  const transfers = all.filter(([, e]) => e.kind === 'transfer').sort((a, b) => b[1].createdAt - a[1].createdAt);
+  if (transfers.length) {
+    pane.append(h('h2', { class: 'section-h' }, '還款紀錄'));
+    pane.append(h('ul', { class: 'settle done' }, transfers.map(([eid, e]) => {
+      const to = Object.keys(e.parts)[0];
+      return h('li', {},
+        h('span', { class: 'who' }, h('b', {}, shortName(e.payer)), h('span', { class: 'arrow', 'aria-label': '轉給' }, '→'), h('b', {}, shortName(to))),
+        h('b', { class: 'amt' }, fmtOrig(e)),
+        T.confirmExp === eid
+          ? h('button', { class: 'btn small danger solid', type: 'button', onclick: () => deleteExpense(eid) }, '確定刪除')
+          : h('button', { class: 'btn small ghost danger', type: 'button', onclick: () => { T.confirmExp = eid; renderAll(true); } }, '刪除'));
+    })));
+  }
+
+  pane.append(ratesBox());
+}
+function catColor(c) { return ['#ff8a5c', '#4a9cf0', '#9b7bf2', '#2fbf98', '#ff6f9f', '#a59fc0'][EXP_CATS.indexOf(c)] || '#a59fc0'; }
+function expRow(eid, e) {
+  const twd = expTWD(e), n = Object.keys(e.parts).length;
+  const place = e.placeId && T.places.get(e.placeId);
+  return h('li', { class: 'exp' },
+    h('span', { class: 'exp-cat', style: `background:${catColor(e.cat)}` }, e.cat.slice(0, 1)),
+    h('button', { type: 'button', class: 'exp-name', onclick: () => openExpense(eid) },
+      h('b', {}, e.title || e.cat),
+      h('span', {}, [`${shortName(e.payer)} 付`, e.splitMode === 'equal' ? `${n} 人均分` : `${n} 人${SPLIT_MODES[e.splitMode]}`, place ? '📍' + place.name : null].filter(Boolean).join('・'))),
+    h('span', { class: 'exp-amt' }, h('b', {}, fmtOrig(e)), e.currency !== 'TWD' ? h('small', {}, twd == null ? '缺匯率' : '≈ ' + fmtNT(twd)) : null));
+}
+function expenseForm() {
+  const f = T.expForm, editing = !!f.id;
+  const people = [...new Set([...T.trip.members, f.payer, ...Object.keys(f.inc)])];
+  // 等焦點移到下一個欄位後再重畫，preserveFocus 才能把焦點放回同一個欄位
+  const rerender = () => setTimeout(() => { if (T && T.expForm === f) renderAll(true); }, 0);
+  const curs = ['TWD', ...Object.keys(T.trip.rates)];
+  if (!curs.includes(f.currency)) curs.push(f.currency);
+  const placesOfDay = [...T.places.entries()].filter(([, p]) => !f.day || effDay(p) === f.day)
+    .sort((a, b) => effDay(a[1]) - effDay(b[1]) || a[1].order - b[1].order);
+  if (f.placeId && !placesOfDay.some(([k]) => k === f.placeId)) f.placeId = '';
+
+  // 每個人分到多少（預覽）
+  const amt = +f.amount || 0, rate = rateOf(f.currency, T.trip.rates);
+  const parts = draftParts(f);
+  const preview = typeof parts === 'object' && amt > 0 && rate != null ? expenseShares({ amount: amt, currency: f.currency, parts }, T.trip.rates) : null;
+
+  const partRows = people.map(u => {
+    const on = !!f.inc[u];
+    const box = h('input', { type: 'checkbox', id: 'inc-' + u, checked: on, onchange: e => {
+      f.inc[u] = e.target.checked;
+      if (f.splitMode === 'shares' && f.inc[u] && !(+f.vals[u] > 0)) f.vals[u] = '1';
+      rerender();
+    } });
+    const val = f.splitMode === 'equal' ? null : h('input', {
+      id: 'val-' + u, class: 'inp', type: 'number', min: 0, step: f.splitMode === 'amount' ? '0.01' : '0.5', inputmode: 'decimal',
+      disabled: !on, value: f.vals[u] ?? '', placeholder: f.splitMode === 'amount' ? '金額' : '份數',
+      'aria-label': `${shortName(u)} 的${f.splitMode === 'amount' ? '金額' : '份數'}`, oninput: e => { f.vals[u] = e.target.value; },
+      onchange: rerender
+    });
+    const sh = preview && preview.get(u);
+    return h('li', { class: on ? '' : 'off' },
+      h('label', { for: 'inc-' + u }, box, h('span', {}, shortName(u))), val,
+      h('span', { class: 'share' }, sh != null ? fmtNT(sh) : ''));
+  });
+  let warn = null;
+  if (typeof parts === 'string' && (amt > 0 || f.splitMode !== 'amount')) warn = parts;
+  if (rate == null) warn = `還沒設定 ${f.currency} 的匯率，到下方「匯率」新增。`;
+
+  const field = (label, el, cls) => h('label', { class: 'field' + (cls ? ' ' + cls : '') }, h('span', {}, label), el);
+  return h('form', { class: 'exp-form', id: 'expForm', onsubmit: e => { e.preventDefault(); saveExpense(); } },
+    h('h3', {}, editing ? '編輯支出' : '記一筆支出'),
+    h('div', { class: 'grid' },
+      field('花在什麼', h('input', { id: 'exp-title', maxlength: 60, placeholder: '例如：晚餐 阿美熱炒', value: f.title, oninput: e => { f.title = e.target.value; } }), 'full'),
+      field('金額', h('input', { id: 'exp-amount', type: 'number', min: 0, step: '0.01', inputmode: 'decimal', value: f.amount, oninput: e => { f.amount = e.target.value; }, onchange: rerender })),
+      field('幣別', h('select', { id: 'exp-cur', onchange: e => { f.currency = e.target.value; rerender(); } }, curs.map(c => h('option', { value: c, selected: c === f.currency }, c === 'TWD' ? 'TWD 新台幣' : c)))),
+      field('誰付的', h('select', { id: 'exp-payer', onchange: e => { f.payer = e.target.value; rerender(); } }, people.map(u => h('option', { value: u, selected: u === f.payer }, shortName(u))))),
+      field('類別', h('select', { id: 'exp-cat', onchange: e => { f.cat = e.target.value; } }, EXP_CATS.map(c => h('option', { value: c, selected: c === f.cat }, c)))),
+      field('第幾天', h('select', { id: 'exp-day', onchange: e => { f.day = +e.target.value; rerender(); } },
+        h('option', { value: 0, selected: f.day === 0 }, '不分天'),
+        Array.from({ length: T.trip.days }, (_, i) => h('option', { value: i + 1, selected: f.day === i + 1 }, `第 ${i + 1} 天${dayDate(i + 1) ? ' ' + dayDate(i + 1) : ''}`)))),
+      field('景點', h('select', { id: 'exp-place', onchange: e => { f.placeId = e.target.value; } },
+        h('option', { value: '' }, placesOfDay.length ? '（不指定）' : '（這天還沒有景點）'),
+        placesOfDay.map(([k, p]) => h('option', { value: k, selected: k === f.placeId }, (f.day ? '' : (effDay(p) ? `D${effDay(p)} ` : '')) + p.name))))),
+    h('div', { class: 'field' }, h('span', {}, '怎麼分'),
+      h('div', { class: 'seg', role: 'group' }, Object.entries(SPLIT_MODES).map(([k, v]) =>
+        h('button', { type: 'button', 'aria-pressed': String(f.splitMode === k), onclick: () => {
+          if (f.splitMode === k) return;
+          f.splitMode = k;
+          // 換分法時重設每人的數字：份數預設 1；金額預設先均分好，再讓人微調
+          const inc = people.filter(u => f.inc[u]);
+          f.vals = {};
+          if (k === 'shares') inc.forEach(u => { f.vals[u] = '1'; });
+          if (k === 'amount' && +f.amount > 0 && inc.length) {
+            const each = Math.floor(+f.amount * 100 / inc.length) / 100;
+            inc.forEach((u, i) => { f.vals[u] = String(i === 0 ? Math.round((+f.amount - each * (inc.length - 1)) * 100) / 100 : each); });
+          }
+          rerender();
+        } }, v)))),
+    h('ul', { class: 'parts' }, partRows),
+    warn ? h('div', { class: 'note warn' }, warn) : null,
+    field('備註', h('textarea', { id: 'exp-note', maxlength: 500, value: f.note, oninput: e => { f.note = e.target.value; } })),
+    h('div', { class: 'acts' },
+      h('button', { class: 'btn primary', type: 'submit' }, editing ? '儲存' : '記下來'),
+      h('button', { class: 'btn', type: 'button', onclick: () => { T.expForm = null; T.confirmExp = null; rerender(); } }, '取消'),
+      h('span', { class: 'spacer' }),
+      editing ? (T.confirmExp === f.id
+        ? h('button', { class: 'btn small danger solid', type: 'button', onclick: () => { const id = f.id; T.expForm = null; deleteExpense(id); toast('已刪除'); } }, '確定刪除')
+        : h('button', { class: 'btn small ghost danger', type: 'button', onclick: () => { T.confirmExp = f.id; rerender(); } }, '刪除')) : null),
+    editing && T.expenses.get(f.id) && T.expenses.get(f.id).by ? h('div', { class: 'byline' }, `由 ${shortName(T.expenses.get(f.id).by)} 記錄`) : null);
+}
+function ratesBox() {
+  const rates = T.trip.rates;
+  const used = new Set([...T.expenses.values()].map(e => e.currency));
+  const codeIn = h('input', { id: 'rate-code', class: 'inp', maxlength: 3, placeholder: 'JPY', list: 'curHints', 'aria-label': '幣別代碼', autocomplete: 'off' });
+  const valIn = h('input', { id: 'rate-val', class: 'inp', type: 'number', min: 0, step: 'any', placeholder: '0.21', 'aria-label': '匯率' });
+  const add = e => {
+    e.preventDefault();
+    const code = codeIn.value.trim().toUpperCase(), v = +valIn.value;
+    if (!/^[A-Z]{3}$/.test(code) || code === 'TWD') { toast('幣別請填 3 個英文字母，例如 JPY'); return; }
+    if (!(v > 0)) { toast('請填寫匯率，例如 1 日圓 ＝ 0.21 台幣'); return; }
+    if (Object.keys(rates).length >= 20 && !(code in rates)) { toast('最多 20 種幣別'); return; }
+    writeTrip({ rates: { ...rates, [code]: v } }); toast(`已設定 1 ${code} ＝ ${v} 台幣`);
+  };
+  return h('section', { class: 'rates' },
+    h('h2', { class: 'section-h' }, '匯率'),
+    h('p', { class: 'credit' }, '每筆支出可以用不同幣別記，結算時依這裡的匯率換成新台幣。匯率要自己填，不會自動更新。'),
+    Object.keys(rates).length ? h('ul', {}, Object.entries(rates).sort().map(([c, v]) => h('li', {},
+      h('b', {}, c), h('span', {}, '1 ' + c + ' ＝'),
+      h('input', { id: 'rate-' + c, class: 'inp', type: 'number', min: 0, step: 'any', value: String(v), 'aria-label': c + ' 匯率',
+        onchange: e => { const n = +e.target.value; if (n > 0) writeTrip({ rates: { ...rates, [c]: n } }); else e.target.value = String(v); } }),
+      h('span', {}, '台幣'),
+      h('button', { type: 'button', class: 'icon-btn', 'aria-label': '移除 ' + c, onclick: () => {
+        if (used.has(c)) { toast(`還有支出用 ${c}，先改掉那些支出才能移除`); return; }
+        const r = { ...rates }; delete r[c]; writeTrip({ rates: r });
+      } }, '×')))) : null,
+    h('form', { class: 'rate-add', onsubmit: add }, codeIn, h('span', {}, '1 單位 ＝'), valIn, h('span', {}, '台幣'), h('button', { class: 'btn small', type: 'submit' }, '新增')),
+    h('datalist', { id: 'curHints' }, CUR_HINTS.filter(c => !(c in rates)).map(c => h('option', { value: c }))));
+}
+
+/* ---------- 行事曆 ---------- */
+function calCell(d, dt) {
+  const day = T.sch.days[d - 1];
+  const spend = daySpend(d);
+  const stops = day.items;
+  return h('button', { type: 'button', class: 'cal-cell trip', style: `--dc:${dayColor(d)}`,
+    'aria-label': `第 ${d} 天，${stops.length} 個景點，花費 ${fmtNT(spend)}，在地圖上看這一天`,
+    onclick: () => { T.selDay = d; setView('map'); fitCurrent(); } },
+    h('span', { class: 'cal-date' }, dt ? h('b', {}, dt.getDate()) : null, h('span', { class: 'cal-d' }, h('span', { class: 'long' }, '第 '), d, h('span', { class: 'long' }, ' 天'))),
+    h('ul', {}, stops.slice(0, 5).map(it => h('li', {}, h('time', {}, fmtT(it.arrive)), ' ', it.p.name)),
+      stops.length > 5 ? h('li', { class: 'more' }, `還有 ${stops.length - 5} 站`) : null,
+      !stops.length ? h('li', { class: 'more' }, '還沒有安排') : null),
+    spend ? h('span', { class: 'cal-spend' }, fmtNT(spend)) : null);
+}
+function renderCal() {
+  const el = $('#cal'); if (!el || T.view !== 'cal') return; el.textContent = '';
+  const n = T.trip.days;
+  const total = [...Array(n)].reduce((s, _, i) => s + daySpend(i + 1), 0), undated = daySpend(0);
+  el.append(h('div', { class: 'cal-head' },
+    h('h2', {}, '行事曆'),
+    h('span', { class: 'muted' }, `${n} 天・${T.places.size} 個地點・花費 ${fmtNT(total + undated)}${undated ? `（不分天 ${fmtNT(undated)}）` : ''}`),
+    h('span', { class: 'spacer' }),
+    h('label', { class: 'cal-start' }, '出發日', h('input', { id: 'calStart', type: 'date', class: 'inp', value: T.trip.startDate, onchange: e => writeTrip({ startDate: e.target.value }) }))));
+  if (!T.trip.startDate) {
+    el.append(h('div', { class: 'note' }, '設定出發日後，會用月曆顯示每一天。'));
+    el.append(h('div', { class: 'cal-cols' }, Array.from({ length: n }, (_, i) => calCell(i + 1, null))));
+    return;
+  }
+  const start = new Date(T.trip.startDate + 'T00:00:00');
+  const end = new Date(start); end.setDate(end.getDate() + n - 1);
+  const key = dt => dt.getFullYear() * 10000 + dt.getMonth() * 100 + dt.getDate();
+  const tripDay = new Map();
+  for (let i = 0; i < n; i++) { const dt = new Date(start); dt.setDate(dt.getDate() + i); tripDay.set(key(dt), i + 1); }
+  const todayKey = key(new Date());
+  for (let m = new Date(start.getFullYear(), start.getMonth(), 1); m <= end; m = new Date(m.getFullYear(), m.getMonth() + 1, 1)) {
+    const grid = h('div', { class: 'cal-grid' }, [...'日一二三四五六'].map(w => h('span', { class: 'cal-w' }, w)));
+    for (let i = 0; i < m.getDay(); i++) grid.append(h('span', { class: 'cal-cell blank' }));
+    const last = new Date(m.getFullYear(), m.getMonth() + 1, 0).getDate();
+    for (let dd = 1; dd <= last; dd++) {
+      const dt = new Date(m.getFullYear(), m.getMonth(), dd), d = tripDay.get(key(dt));
+      const cell = d ? calCell(d, dt) : h('span', { class: 'cal-cell' }, h('span', { class: 'cal-date' }, h('b', {}, dd)));
+      if (key(dt) === todayKey) cell.classList.add('today');
+      grid.append(cell);
+    }
+    el.append(h('section', { class: 'cal-month' }, h('h3', {}, `${m.getFullYear()} 年 ${m.getMonth() + 1} 月`), grid));
+  }
+}
+
 /* ---------- share / export ---------- */
 async function copyToClipboard(text, okMsg) {
   try { await navigator.clipboard.writeText(text); toast(okMsg); }
@@ -978,8 +1388,9 @@ function download(kind) {
   const base = T.trip.title.replace(/[\\/:*?"<>|]/g, '').trim() || '行程';
   const data = kind === 'json'
     ? JSON.stringify({ format: 'taiwan-trip-plan', version: 2, exportedAt: new Date().toISOString(),
-        trip: { title: T.trip.title, startDate: T.trip.startDate, days: T.trip.days, startTime: T.trip.startTime, dayModes: T.trip.dayModes },
-        places: [...T.places.values()].map(({ by, ...p }) => p) }, null, 2)
+        trip: { title: T.trip.title, startDate: T.trip.startDate, days: T.trip.days, startTime: T.trip.startTime, dayModes: T.trip.dayModes, rates: T.trip.rates },
+        places: [...T.places.values()].map(({ by, ...p }) => p),
+        expenses: [...T.expenses.values()].map(({ by, payer, parts, ...e }) => ({ ...e, payer: realName(payer), parts: Object.fromEntries(Object.entries(parts).map(([u, v]) => [realName(u), v])) })) }, null, 2)
     : tripText();
   const url = URL.createObjectURL(new Blob([data], { type: kind === 'json' ? 'application/json' : 'text/plain;charset=utf-8' }));
   const a = h('a', { href: url, download: `${base}.${kind}` }); document.body.append(a); a.click(); a.remove();
