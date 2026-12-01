@@ -420,3 +420,32 @@ button.thumb:hover { border-color: var(--pink); }
 .viewer { position: fixed; inset: 0; z-index: 5000; background: rgba(30, 26, 48, .86); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 16px; }
 .viewer img { max-width: 100%; max-height: calc(100% - 64px); object-fit: contain; border-radius: 12px; background: #fff; box-shadow: var(--shadow-lg); }
 .viewer-bar { display: flex; align-items: center; gap: 10px; color: #fff; font-size: 14px; }
+
+/* ---------- 旅伴、支付方式清單、修改歷史 ---------- */
+.tag { display: inline-block; margin-left: 6px; font-size: 11px; font-weight: 700; color: #8a5a00; background: var(--butter-soft); border-radius: 999px; padding: 0 7px; vertical-align: 1px; white-space: nowrap; }
+.tag.on { color: #18806a; background: var(--mint-soft); margin-left: 0; }
+.people li { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.people .pname { flex: 1; min-width: 0; font-weight: 700; }
+.people .pname-in { flex: 1; min-width: 6em; width: auto; padding: 3px 8px; }
+.people .tag { margin-left: 0; }
+.people select { border: 2px solid var(--line); background: #fff; border-radius: 10px; padding: 2px 6px; font-size: 13px; max-width: 9em; }
+.people .avatar { width: 28px; height: 28px; font-size: 12px; }
+.merge-ask { background: var(--butter-soft); border-radius: 14px; padding: 8px 10px; font-size: 13px; }
+.merge-ask span { flex-basis: 100%; }
+.rate-add .inp:not(#rate-code):not(#rate-val) { flex: 1; min-width: 0; width: auto; }
+.pm-list li { gap: 4px; }
+.pm-list .inp { flex: 1; width: auto; min-width: 0; padding: 3px 8px; }
+.exp-name .exp-by { font-size: 11px; color: var(--muted); opacity: .85; }
+.hist { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.hist > li { border-left: 3px solid var(--line); padding: 2px 0 2px 10px; font-size: 13px; }
+.hist > li.hist-create, .hist > li.hist-paid { border-color: var(--mint); }
+.hist > li.hist-update { border-color: var(--sky); }
+.hist > li.hist-delete { border-color: var(--danger); }
+.hist > li.hist-merge { border-color: var(--lilac); }
+.hist-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
+.hist-head small { color: var(--muted); font-size: 12px; margin-left: auto; }
+.hist .linkish { border: 0; background: transparent; padding: 0; color: var(--sky); font: inherit; font-weight: 700; text-align: left; cursor: pointer; }
+.hist .linkish:hover { text-decoration: underline; }
+.hist-changes { list-style: none; margin: 2px 0 0; padding: 0; color: var(--muted); font-size: 12px; }
+.hist-changes .f { color: var(--ink); font-weight: 700; }
+.hist-changes s { opacity: .75; }

@@ -1,14 +1,14 @@
 // 環島共筆 — 自架版主程式
 import { firebaseConfig } from './firebase-config.js';
 // 更新網站時，把這裡和 index.html 的 ?v= 一起改成新的數字，大家的瀏覽器就會抓新版
-import { EXP_CATS, SPLIT_MODES, rateOf, expenseShares, balances, settle } from './split.js?v=20261130b';
+import { EXP_CATS, SPLIT_MODES, rateOf, expenseShares, balances, settle } from './split.js?v=20261130c';
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
 import {
   getAuth, onAuthStateChanged, signInWithPopup, signInWithRedirect, GoogleAuthProvider, signOut
 } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js';
 import {
   getFirestore, collection, doc, addDoc, setDoc, updateDoc, deleteDoc, getDocs, onSnapshot,
-  query, where, serverTimestamp, arrayUnion, arrayRemove, writeBatch
+  query, where, orderBy, limit, serverTimestamp, arrayUnion, arrayRemove, writeBatch
 } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
 
 /* ================= constants ================= */
@@ -239,7 +239,7 @@ async function createTrip(title) {
 }
 const memberInfo = () => ({ name: (me.displayName || '旅人').slice(0, 60), photo: (me.photoURL || '').slice(0, 500), lastSeen: serverTimestamp() });
 async function deleteTrip(id) {
-  for (const sub of ['places', 'receipts', 'expenses', 'members']) {
+  for (const sub of ['places', 'receipts', 'expenses', 'history', 'members']) {
     const snap = await getDocs(collection(db, 'trips', id, sub));
     const docs = sub === 'members' ? snap.docs.filter(d => d.id !== me.uid).concat(snap.docs.filter(d => d.id === me.uid)) : snap.docs;
     for (let i = 0; i < docs.length; i += 400) {
@@ -310,8 +310,12 @@ function normTrip(t) {
   if (t.rates && typeof t.rates === 'object') for (const [k, v] of Object.entries(t.rates)) if (/^[A-Z]{3}$/.test(k) && k !== 'TWD' && +v > 0) rates[k] = +v;
   const methods = Array.isArray(t.methods)
     ? [...new Set(t.methods.filter(s => typeof s === 'string' && s.trim()).map(s => s.trim().slice(0, 20)))].slice(0, 20) : [];
+  const cleanList = (arr, max) => [...new Set(arr.filter(s => typeof s === 'string' && s.trim()).map(s => s.trim().slice(0, 20)))].slice(0, max);
+  const payMethods = Array.isArray(t.payMethods) && t.payMethods.length ? cleanList(t.payMethods, 30) : null;
+  const guests = {};
+  if (t.guests && typeof t.guests === 'object') for (const [k, v] of Object.entries(t.guests)) if (/^g_[A-Za-z0-9]{4,30}$/.test(k) && typeof v === 'string' && v.trim()) guests[k] = v.trim().slice(0, 20);
   return {
-    rates, methods,
+    rates, methods, payMethods, guests,
     title: typeof t.title === 'string' && t.title.trim() ? t.title : '未命名行程',
     startDate: /^\d{4}-\d{2}-\d{2}$/.test(t.startDate || '') ? t.startDate : '',
     days: Math.min(14, Math.max(1, Math.round(+t.days || 3))),
@@ -347,7 +351,9 @@ function normExpense(e) {
     cat: EXP_CATS.includes(e.cat) ? e.cat : '其他', note: String(e.note || '').slice(0, 500),
     method: typeof e.method === 'string' ? e.method.slice(0, 20) : '',
     receipts: Array.isArray(e.receipts) ? e.receipts.filter(x => typeof x === 'string' && x).slice(0, MAX_RECEIPTS) : [],
-    by: typeof e.by === 'string' ? e.by : '', createdAt: +e.createdAt || 0
+    by: typeof e.by === 'string' ? e.by : '', createdAt: +e.createdAt || 0,
+    updatedBy: typeof e.updatedBy === 'string' && e.updatedBy ? e.updatedBy : (typeof e.by === 'string' ? e.by : ''),
+    updatedAt: +e.updatedAt || +e.createdAt || 0
   };
 }
 
@@ -359,7 +365,8 @@ function buildPlanner(id) {
     tab: 'plan', results: [], searching: false, searchErr: '', lastQ: '', addTarget: 0,
     routes: new Map(), routePending: new Set(), fitted: false, subs: [], sch: null,
     view: 'map', expenses: new Map(), expensesLoaded: false, expForm: null, expCat: 'all', expMethod: 'all', confirmExp: null,
-    receiptCache: new Map(), receiptLoading: new Set(), settleMethod: {}
+    receiptCache: new Map(), receiptLoading: new Set(), settleMethod: {},
+    hist: new Map(), recent: null, mergeAsk: null
   };
   const titleIn = h('input', { id: 'tripTitle', class: 'title-input', maxlength: 40, 'aria-label': '行程名稱' });
   titleIn.addEventListener('change', () => { const v = titleIn.value.trim(); if (v && v !== T.trip.title) writeTrip({ title: v }); else titleIn.value = T.trip.title; });
@@ -1012,17 +1019,101 @@ const fmtOrig = e => e.currency === 'TWD' ? fmtNT(e.amount) : `${e.currency} ${f
 const CUR_HINTS = ['JPY', 'USD', 'EUR', 'KRW', 'HKD', 'CNY', 'THB', 'SGD', 'MYR', 'VND', 'GBP', 'AUD'];
 // 用在結算文字、備份檔：要真名，不要「你」
 function realName(uid) {
+  if (T.trip.guests[uid]) return T.trip.guests[uid];
   const m = T.members.get(uid);
   if (m && m.name) return m.name;
   if (uid === me.uid) return me.displayName || '我';
   return '已離開的旅伴';
 }
 const shortName = uid => uid === me.uid ? '你' : realName(uid);
-// 分帳的人＝目前行程成員；舊支出裡已離開的人也列出來，差額才對得上
+const isGuest = uid => !!T.trip.guests[uid];
+const guestIds = () => Object.keys(T.trip.guests);
+// 排序：自己 → 登入成員 → 未登入旅伴 → 已離開的人
+const personRank = uid => uid === me.uid ? 0 : T.trip.members.includes(uid) ? 1 : isGuest(uid) ? 2 : 3;
+// 分帳的人＝登入成員＋未登入旅伴；舊支出裡已離開的人也列出來，差額才對得上
 function splitPeople() {
-  const set = new Set(T.trip.members);
+  const set = new Set([...T.trip.members, ...guestIds()]);
   for (const e of T.expenses.values()) { set.add(e.payer); Object.keys(e.parts).forEach(u => set.add(u)); }
-  return [...set].sort((a, b) => (a === me.uid ? -1 : b === me.uid ? 1 : T.trip.members.includes(b) - T.trip.members.includes(a)));
+  return [...set].sort((a, b) => personRank(a) - personRank(b));
+}
+function addGuest(name) {
+  name = String(name || '').trim().slice(0, 20);
+  if (!name) { toast('請輸入旅伴的名字'); return null; }
+  if (guestIds().length >= 50) { toast('未登入的旅伴最多 50 位'); return null; }
+  const id = 'g_' + doc(collection(db, 'trips', T.id, 'expenses')).id.slice(0, 16).replace(/[^A-Za-z0-9]/g, 'x');
+  writeTrip({ guests: { ...T.trip.guests, [id]: name } });
+  toast(`已新增旅伴「${name}」`);
+  return id;
+}
+const personUsed = uid => [...T.expenses.values()].filter(e => e.payer === uid || uid in e.parts).length;
+
+/* ---------- 修改歷史 ---------- */
+const ACTIONS = { create: '新增', update: '修改', delete: '刪除', paid: '記錄還款', merge: '合併旅伴' };
+const fmtWhen = ms => { const d = new Date(ms); return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
+function splitDesc(e) {
+  const ent = Object.entries(e.parts);
+  if (e.splitMode === 'equal') return '均分：' + ent.map(([u]) => realName(u)).join('、');
+  return SPLIT_MODES[e.splitMode] + '：' + ent.map(([u, v]) => `${realName(u)} ${fmtNum(v)}`).join('、');
+}
+function expFields(e) {
+  const place = e.placeId && T.places.get(e.placeId);
+  return {
+    '名稱': e.title || '（無）', '金額': fmtOrig(e), '付款人': realName(e.payer), '分法': splitDesc(e),
+    '第幾天': e.day ? `第 ${e.day} 天` : '不分天', '景點': place ? place.name : e.placeId ? '（已刪除的景點）' : '（無）',
+    '類別': e.cat, '支付方式': methodLabel(e.method), '備註': e.note || '（無）'
+  };
+}
+function diffExp(a, b) {
+  const A = expFields(a), B = expFields(b);
+  return Object.keys(B).filter(k => A[k] !== B[k]).map(k => ({ f: k, from: String(A[k]).slice(0, 120), to: String(B[k]).slice(0, 120) }));
+}
+function expSummary(e) {
+  return (e.kind === 'transfer' ? `還款 ${realName(e.payer)} → ${realName(Object.keys(e.parts)[0])} ${fmtOrig(e)}` : `${e.title || e.cat} ${fmtOrig(e)}`).slice(0, 120);
+}
+// 產生一筆歷史；回傳 { ref, data }，由呼叫的人決定直接寫入或放進 batch
+function histDoc(eid, action, e, changes = []) {
+  const ref = doc(collection(db, 'trips', T.id, 'history'));
+  const data = { expenseId: eid, action, title: expSummary(e), by: me.uid, byName: realName(me.uid).slice(0, 60), at: Date.now(), changes: changes.slice(0, 20) };
+  const list = T.hist.get(eid); if (Array.isArray(list)) list.push({ id: ref.id, ...data });
+  if (Array.isArray(T.recent)) T.recent.unshift({ id: ref.id, ...data });
+  return { ref, data };
+}
+function logHistory(eid, action, e, changes) {
+  const { ref, data } = histDoc(eid, action, e, changes);
+  setDoc(ref, data).catch(err => toast('修改紀錄沒有存到：' + errMsg(err)));
+}
+async function loadHistory(eid) {
+  if (T.hist.has(eid)) return;
+  T.hist.set(eid, 'loading');
+  const tripId = T.id;
+  try {
+    const snap = await getDocs(query(collection(db, 'trips', tripId, 'history'), where('expenseId', '==', eid)));
+    if (!T || T.id !== tripId) return;
+    T.hist.set(eid, snap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => a.at - b.at));
+  } catch (err) { if (!T) return; T.hist.delete(eid); toast(errMsg(err)); }
+  renderAll(true);
+}
+async function loadRecent() {
+  T.recent = 'loading'; renderAll(true);
+  const tripId = T.id;
+  try {
+    const snap = await getDocs(query(collection(db, 'trips', tripId, 'history'), orderBy('at', 'desc'), limit(30)));
+    if (!T || T.id !== tripId) return;
+    T.recent = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  } catch (err) { if (!T) return; T.recent = null; toast(errMsg(err)); }
+  renderAll(true);
+}
+function histItem(hh, showTitle) {
+  const exists = T.expenses.has(hh.expenseId);
+  return h('li', { class: 'hist-' + hh.action },
+    h('div', { class: 'hist-head' },
+      h('b', {}, ACTIONS[hh.action] || hh.action),
+      showTitle ? (exists && hh.action !== 'delete'
+        ? h('button', { type: 'button', class: 'linkish', onclick: () => openExpense(hh.expenseId) }, hh.title)
+        : h('span', {}, hh.title)) : null,
+      h('small', {}, `${hh.by === me.uid ? '你' : hh.byName || '旅伴'}・${fmtWhen(hh.at)}`)),
+    (hh.changes || []).length ? h('ul', { class: 'hist-changes' }, hh.changes.map(c =>
+      h('li', {}, h('span', { class: 'f' }, c.f + '：'), h('s', {}, c.from), ' → ', h('span', {}, c.to)))) : null);
 }
 function expTWD(e) { const r = rateOf(e.currency, T.trip.rates); return r == null ? null : e.amount * r; }
 function daySpend(d) {
@@ -1039,11 +1130,13 @@ function deleteExpense(eid) {
   const e = T.expenses.get(eid);
   T.expenses.delete(eid); T.confirmExp = null;
   deleteDoc(expRef(eid)).catch(err => toast(errMsg(err)));
+  if (e) logHistory(eid, 'delete', e, []);
   if (e) e.receipts.forEach(rid => { T.receiptCache.delete(rid); deleteDoc(receiptRef(rid)).catch(() => {}); });
   renderAll(true);
 }
-// 支付方式：預設清單＋這個行程自訂的
-const methodsOf = () => [...DEFAULT_METHODS, ...T.trip.methods.filter(m => !DEFAULT_METHODS.includes(m))];
+// 支付方式：行程自己的完整清單；舊行程還沒編輯過時，用「預設＋之前自訂的」
+const methodsOf = () => T.trip.payMethods || [...DEFAULT_METHODS, ...T.trip.methods.filter(m => !DEFAULT_METHODS.includes(m))];
+const pickDefault = (...prefs) => { const l = methodsOf(); return prefs.find(p => l.includes(p)) || l[0] || ''; };
 const methodLabel = m => m || '未填';
 
 /* ---------- 憑證照片 ---------- */
@@ -1104,12 +1197,12 @@ function receiptThumbs(list, { onRemove } = {}) {
 }
 
 function newDraft() {
-  const ppl = T.trip.members;
+  const ppl = [...T.trip.members, ...guestIds()];
   return {
     id: null, title: '', amount: '', currency: 'TWD', payer: me.uid, splitMode: 'equal',
     inc: Object.fromEntries(ppl.map(u => [u, true])), vals: {},
     day: typeof T.selDay === 'number' ? T.selDay : 0, placeId: '', cat: '餐飲', note: '',
-    method: '現金', receipts: [], removed: [], busy: false
+    method: pickDefault('現金'), receipts: [], removed: [], busy: false, guestName: ''
   };
 }
 function draftFrom(eid, e) {
@@ -1118,7 +1211,7 @@ function draftFrom(eid, e) {
     inc: Object.fromEntries(Object.keys(e.parts).map(u => [u, true])),
     vals: Object.fromEntries(Object.entries(e.parts).map(([u, v]) => [u, String(v)])),
     day: e.day, placeId: e.placeId, cat: e.cat, note: e.note,
-    method: e.method, receipts: e.receipts.map(id => ({ id })), removed: [], busy: false
+    method: e.method, receipts: e.receipts.map(id => ({ id })), removed: [], busy: false, guestName: ''
   };
 }
 async function addReceiptFiles(f, files) {
@@ -1140,7 +1233,7 @@ async function addReceiptFiles(f, files) {
 function openExpense(eid) {
   const e = eid && T.expenses.get(eid);
   T.expForm = e ? draftFrom(eid, e) : newDraft(); T.tab = 'split'; renderAll(true);
-  if (e) loadReceipts(eid);
+  if (e) { loadReceipts(eid); loadHistory(eid); }
   setTimeout(() => { const f = $('#expForm'); if (f) { f.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); const t = $('#exp-title'); if (t && !eid) t.focus(); } }, 0);
 }
 // 草稿 → 要寫入的 parts；不合法時回傳錯誤訊息字串
@@ -1170,9 +1263,16 @@ async function saveExpense() {
     kind: 'expense', title, amount, currency: f.currency, payer: f.payer, splitMode: f.splitMode, parts,
     day: Math.min(f.day, T.trip.days), placeId: T.places.has(f.placeId) ? f.placeId : '', cat: f.cat, note: f.note.trim(),
     method: f.method, receipts: f.receipts.map(r => r.id),
-    by: old ? old.by : me.uid, createdAt: old ? old.createdAt : Date.now()
+    by: old ? old.by : me.uid, createdAt: old ? old.createdAt : Date.now(),
+    updatedBy: me.uid, updatedAt: Date.now()
   });
   const eid = f.id || doc(collection(db, 'trips', T.id, 'expenses')).id;
+  // 修改歷史：比對改了哪些欄位（照片另外算）
+  const changes = old ? diffExp(old, data) : [];
+  const added = f.receipts.filter(r => r.isNew).length;
+  if (old && (added || f.removed.length))
+    changes.push({ f: '憑證', from: `${old.receipts.length} 張`, to: `${data.receipts.length} 張（${[added ? `新增 ${added}` : '', f.removed.length ? `移除 ${f.removed.length}` : ''].filter(Boolean).join('、')}）` });
+  if (old && !changes.length) { T.expForm = null; toast('沒有任何修改'); renderAll(true); return; }
   // 先把新照片傳上去，全部成功才存支出，避免支出指到不存在的照片
   const fresh = f.receipts.filter(r => r.isNew);
   if (fresh.length) {
@@ -1187,17 +1287,22 @@ async function saveExpense() {
     fresh.forEach(r => { T.receiptCache.set(r.id, r.data); delete r.isNew; });
   }
   writeExpense(eid, data);
+  logHistory(eid, old ? 'update' : 'create', data, changes);
   f.removed.forEach(rid => { T.receiptCache.delete(rid); deleteDoc(receiptRef(rid)).catch(() => {}); });
   if (T.expForm === f) T.expForm = null;
   toast(old ? '已更新' : `已記下「${title}」`); renderAll(true);
 }
 function markPaid(t) {
   const eid = doc(collection(db, 'trips', T.id, 'expenses')).id;
-  const method = T.settleMethod[t.from + '>' + t.to] || '轉帳';
-  writeExpense(eid, normExpense({
+  const method = T.settleMethod[t.from + '>' + t.to] || pickDefault('轉帳');
+  const now = Date.now();
+  const data = normExpense({
     kind: 'transfer', title: '還款', amount: t.amount, currency: 'TWD', payer: t.from, splitMode: 'amount',
-    parts: { [t.to]: t.amount }, day: 0, placeId: '', cat: '其他', note: '', method, receipts: [], by: me.uid, createdAt: Date.now()
-  }));
+    parts: { [t.to]: t.amount }, day: 0, placeId: '', cat: '其他', note: '', method, receipts: [],
+    by: me.uid, createdAt: now, updatedBy: me.uid, updatedAt: now
+  });
+  writeExpense(eid, data);
+  logHistory(eid, 'paid', data, [{ f: '支付方式', from: '', to: methodLabel(method) }]);
   toast(`已記下 ${shortName(t.from)} → ${shortName(t.to)} ${fmtNT(t.amount)}（${method}）`); renderAll(true);
 }
 function settleText(bal, plan) {
@@ -1219,7 +1324,7 @@ function renderSplit() {
   // 總覽
   const sum = h('section', { class: 'split-sum' },
     h('div', { class: 'split-total' }, h('span', {}, '總花費'), h('b', {}, fmtNT(bal.total)),
-      h('small', {}, `${spends.length} 筆・${bal.rows.length} 人${bal.rows.length ? `・平均 ${fmtNT(bal.total / Math.max(1, T.trip.members.length))}` : ''}`)),
+      h('small', {}, `${spends.length} 筆・${bal.rows.length} 人${bal.rows.length ? `・平均 ${fmtNT(bal.total / Math.max(1, T.trip.members.length + guestIds().length))}` : ''}`)),
     h('button', { class: 'btn primary', type: 'button', onclick: () => openExpense(null) }, '＋ 記一筆'));
   pane.append(sum);
   if (bal.missing.length) pane.append(h('div', { class: 'note warn' }, `${bal.missing.join('、')} 還沒設定匯率，這些支出暫時沒算進去。到下方「匯率」設定。`));
@@ -1231,7 +1336,7 @@ function renderSplit() {
       const m = T.members.get(r.uid) || {}, net = Math.round(r.net);
       return h('li', {},
         avatar(m.photo, realName(r.uid)),
-        h('span', { class: 'bal-name' }, h('b', {}, shortName(r.uid)), h('small', {}, `實付 ${fmtNT(r.paid)}・應付 ${fmtNT(r.owed)}`)),
+        h('span', { class: 'bal-name' }, h('b', {}, shortName(r.uid), isGuest(r.uid) ? h('span', { class: 'tag' }, '未登入') : null), h('small', {}, `實付 ${fmtNT(r.paid)}・應付 ${fmtNT(r.owed)}`)),
         h('span', { class: 'bal-net ' + (net > 0 ? 'pos' : net < 0 ? 'neg' : '') }, net > 0 ? `應收 ${fmtNT(net)}` : net < 0 ? `應付 ${fmtNT(-net)}` : '結清'));
     })));
   }
@@ -1241,7 +1346,7 @@ function renderSplit() {
   if (!plan.length) pane.append(h('div', { class: 'note' }, spends.length ? '大家都結清了 🎉' : '記下第一筆花費後，這裡會算出誰該轉給誰。'));
   else {
     pane.append(h('ul', { class: 'settle' }, plan.map((t, i) => {
-      const k = t.from + '>' + t.to, cur = T.settleMethod[k] || '轉帳';
+      const k = t.from + '>' + t.to, cur = T.settleMethod[k] || pickDefault('轉帳');
       return h('li', {},
         h('span', { class: 'who' }, h('b', {}, shortName(t.from)), h('span', { class: 'arrow', 'aria-label': '轉給' }, '→'), h('b', {}, shortName(t.to))),
         h('b', { class: 'amt' }, fmtNT(t.amount)),
@@ -1316,30 +1421,106 @@ function renderSplit() {
     })));
   }
 
-  pane.append(methodsBox(), ratesBox());
+  pane.append(peopleBox(), methodsBox(), ratesBox(), recentBox());
+}
+
+/* ---------- 旅伴（登入成員＋未登入旅伴） ---------- */
+async function mergeGuest(gid, uid) {
+  const gname = realName(gid), uname = realName(uid);
+  const affected = [...T.expenses.entries()].filter(([, e]) => e.payer === gid || gid in e.parts);
+  const batches = [writeBatch(db)];
+  let n = 0;
+  for (const [eid, e] of affected) {
+    const parts = { ...e.parts };
+    if (gid in parts) {
+      const v = parts[gid]; delete parts[gid];
+      parts[uid] = e.splitMode === 'equal' ? 1 : Math.round(((parts[uid] || 0) + v) * 100) / 100;
+    }
+    const ne = { ...e, payer: e.payer === gid ? uid : e.payer, parts, updatedBy: me.uid, updatedAt: Date.now() };
+    const hd = histDoc(eid, 'merge', ne, [{ f: '旅伴', from: `${gname}（未登入）`, to: uname }]);
+    if (n >= 200) { batches.push(writeBatch(db)); n = 0; }
+    batches[batches.length - 1].set(expRef(eid), ne).set(hd.ref, hd.data); n++;
+    T.expenses.set(eid, ne);
+  }
+  const g = { ...T.trip.guests }; delete g[gid];
+  batches[batches.length - 1].update(doc(db, 'trips', T.id), { guests: g, updatedAt: serverTimestamp() });
+  T.trip.guests = g; T.mergeAsk = null; renderAll(true);
+  try { for (const b of batches) await b.commit(); toast(`已把「${gname}」合併到 ${uname}（${affected.length} 筆）`); }
+  catch (err) { toast('合併失敗：' + errMsg(err)); }
+}
+function peopleBox() {
+  const members = [...T.trip.members].sort((a, b) => personRank(a) - personRank(b));
+  const guests = guestIds();
+  const inp = h('input', { id: 'guest-new', class: 'inp', maxlength: 20, placeholder: '沒登入的旅伴名字，例如：阿嬤', 'aria-label': '新旅伴名字' });
+  const ask = T.mergeAsk;
+  return h('section', { class: 'rates people' },
+    h('h2', { class: 'section-h' }, '旅伴'),
+    h('p', { class: 'credit' }, '用 Google 登入並加入行程的人會自動列在這裡；沒登入的人可以直接打名字新增，之後他登入了，再把他合併到帳號。'),
+    h('ul', {},
+      members.map(uid => { const m = T.members.get(uid) || {};
+        return h('li', {}, avatar(m.photo, realName(uid)), h('span', { class: 'pname' }, shortName(uid)), h('span', { class: 'tag on' }, '已登入')); }),
+      guests.map(gid => {
+        const used = personUsed(gid);
+        const row = h('li', {}, avatar('', realName(gid)),
+          h('input', { id: 'guest-' + gid, class: 'inp pname-in', maxlength: 20, value: T.trip.guests[gid], 'aria-label': '旅伴名字',
+            onchange: e => { const v = e.target.value.trim().slice(0, 20); if (!v) { e.target.value = T.trip.guests[gid]; return; } if (v !== T.trip.guests[gid]) writeTrip({ guests: { ...T.trip.guests, [gid]: v } }); } }),
+          h('span', { class: 'tag' }, '未登入'),
+          members.length ? h('select', { id: 'merge-' + gid, 'aria-label': `把 ${realName(gid)} 合併到帳號`, onchange: e => { T.mergeAsk = e.target.value ? { gid, uid: e.target.value } : null; renderAll(true); } },
+            h('option', { value: '' }, '合併到帳號…'), members.map(uid => h('option', { value: uid, selected: ask && ask.gid === gid && ask.uid === uid }, realName(uid)))) : null,
+          h('button', { type: 'button', class: 'icon-btn', 'aria-label': '移除 ' + realName(gid), onclick: () => {
+            if (used) { toast(`「${realName(gid)}」還有 ${used} 筆帳，請先合併到帳號或改掉那些支出`); return; }
+            const g = { ...T.trip.guests }; delete g[gid]; writeTrip({ guests: g });
+          } }, '×'));
+        const out = [row];
+        if (ask && ask.gid === gid) out.push(h('li', { class: 'merge-ask' },
+          h('span', {}, `把「${realName(gid)}」的 ${used} 筆帳全部轉給「${realName(ask.uid)}」，然後移除「${realName(gid)}」？`),
+          h('button', { type: 'button', class: 'btn small primary', onclick: () => mergeGuest(gid, ask.uid) }, '確定合併'),
+          h('button', { type: 'button', class: 'btn small', onclick: () => { T.mergeAsk = null; renderAll(true); } }, '取消')));
+        return out;
+      })),
+    h('form', { class: 'rate-add', onsubmit: e => { e.preventDefault(); const v = inp.value; inp.value = ''; if (!addGuest(v)) inp.value = v; } },
+      inp, h('button', { class: 'btn small', type: 'submit' }, '新增旅伴')),
+    h('button', { type: 'button', class: 'btn small mint', style: 'align-self:flex-start', onclick: shareLink }, '邀請朋友登入（複製連結）'));
 }
 function methodsBox() {
-  const custom = T.trip.methods.filter(m => !DEFAULT_METHODS.includes(m));
-  const used = new Set([...T.expenses.values()].map(e => e.method));
+  const list = methodsOf();
+  const save = arr => writeTrip({ payMethods: arr });
   const inp = h('input', { id: 'method-new', class: 'inp', maxlength: 20, placeholder: '例如：阿傑的玉山卡', 'aria-label': '新的支付方式' });
   return h('section', { class: 'rates' },
     h('h2', { class: 'section-h' }, '支付方式'),
-    h('div', { class: 'method-pills' },
-      DEFAULT_METHODS.map(m => h('span', { class: 'pill' }, m)),
-      custom.map(m => h('span', { class: 'pill pink' }, m,
-        h('button', { type: 'button', class: 'pill-x', 'aria-label': '移除 ' + m, onclick: () => {
-          if (used.has(m)) { toast(`還有支出用「${m}」，先改掉那些支出才能移除`); return; }
-          writeTrip({ methods: T.trip.methods.filter(x => x !== m) });
-        } }, '×')))),
+    h('p', { class: 'credit' }, '可以改名、調順序、刪除或新增。改名或刪除不會影響已經記好的支出，它們會保留原本的名稱。'),
+    h('ul', { class: 'pm-list' }, list.map((m, i) => h('li', {},
+      h('input', { id: 'pm-' + i, class: 'inp', maxlength: 20, value: m, 'aria-label': `第 ${i + 1} 個支付方式`, onchange: e => {
+        const v = e.target.value.trim().slice(0, 20);
+        if (!v) { e.target.value = m; return; }
+        if (v !== m && list.includes(v)) { toast('已經有這個支付方式了'); e.target.value = m; return; }
+        if (v !== m) { const arr = [...list]; arr[i] = v; save(arr); }
+      } }),
+      h('button', { type: 'button', class: 'icon-btn', 'aria-label': `把 ${m} 往上移`, disabled: i === 0, onclick: () => { const arr = [...list]; [arr[i - 1], arr[i]] = [arr[i], arr[i - 1]]; save(arr); } }, '▲'),
+      h('button', { type: 'button', class: 'icon-btn', 'aria-label': `把 ${m} 往下移`, disabled: i === list.length - 1, onclick: () => { const arr = [...list]; [arr[i + 1], arr[i]] = [arr[i], arr[i + 1]]; save(arr); } }, '▼'),
+      h('button', { type: 'button', class: 'icon-btn', 'aria-label': '刪除 ' + m, onclick: () => {
+        if (list.length <= 1) { toast('至少要留一個支付方式'); return; }
+        save(list.filter((_, k) => k !== i)); toast(`已刪除「${m}」，用過它的支出會保留原本的名稱`);
+      } }, '×')))),
     h('form', { class: 'rate-add', onsubmit: e => {
       e.preventDefault();
       const m = inp.value.trim().slice(0, 20);
       if (!m) return;
-      if (methodsOf().includes(m)) { toast('已經有這個支付方式了'); return; }
-      if (T.trip.methods.length >= 20) { toast('自訂的支付方式最多 20 個'); return; }
+      if (list.includes(m)) { toast('已經有這個支付方式了'); return; }
+      if (list.length >= 30) { toast('支付方式最多 30 個'); return; }
       inp.value = '';
-      writeTrip({ methods: [...T.trip.methods, m] }); toast(`已新增「${m}」`);
+      save([...list, m]); toast(`已新增「${m}」`);
     } }, inp, h('button', { class: 'btn small', type: 'submit' }, '新增')));
+}
+function recentBox() {
+  const r = T.recent;
+  return h('section', { class: 'rates' },
+    h('h2', { class: 'section-h' }, '最近的修改'),
+    r == null ? h('button', { type: 'button', class: 'btn small', style: 'align-self:flex-start', onclick: loadRecent }, '載入最近 30 筆修改紀錄')
+      : r === 'loading' ? h('p', { class: 'muted' }, '讀取中…')
+      : !r.length ? h('div', { class: 'note' }, '還沒有修改紀錄（這個功能加入之前的修改不會留下紀錄）。')
+      : h('ul', { class: 'hist' }, r.map(x => histItem(x, true))),
+    Array.isArray(r) ? h('button', { type: 'button', class: 'btn small ghost', style: 'align-self:flex-start', onclick: loadRecent }, '重新整理') : null);
 }
 function catColor(c) { return ['#ff8a5c', '#4a9cf0', '#9b7bf2', '#2fbf98', '#ff6f9f', '#a59fc0'][EXP_CATS.indexOf(c)] || '#a59fc0'; }
 function expRow(eid, e) {
@@ -1350,12 +1531,21 @@ function expRow(eid, e) {
     h('button', { type: 'button', class: 'exp-name', onclick: () => openExpense(eid) },
       h('b', {}, e.title || e.cat),
       h('span', {}, [`${shortName(e.payer)} 付`, e.method || null, e.splitMode === 'equal' ? `${n} 人均分` : `${n} 人${SPLIT_MODES[e.splitMode]}`,
-        e.receipts.length ? `📎 ${e.receipts.length}` : null, place ? '📍' + place.name : null].filter(Boolean).join('・'))),
+        e.receipts.length ? `📎 ${e.receipts.length}` : null, place ? '📍' + place.name : null].filter(Boolean).join('・')),
+      h('small', { class: 'exp-by' }, e.updatedBy && e.updatedAt > 1e12 ? `${shortName(e.updatedBy)}・${fmtWhen(e.updatedAt)} ${e.updatedAt > e.createdAt + 1000 ? '修改' : '新增'}` : e.by ? `${shortName(e.by)} 新增` : '')),
     h('span', { class: 'exp-amt' }, h('b', {}, fmtOrig(e)), e.currency !== 'TWD' ? h('small', {}, twd == null ? '缺匯率' : '≈ ' + fmtNT(twd)) : null));
 }
 function expenseForm() {
   const f = T.expForm, editing = !!f.id;
-  const people = [...new Set([...T.trip.members, f.payer, ...Object.keys(f.inc)])];
+  const people = [...new Set([...T.trip.members, ...guestIds(), f.payer, ...Object.keys(f.inc)])].sort((a, b) => personRank(a) - personRank(b));
+  const hist = editing ? T.hist.get(f.id) : null;
+  const guestIn = h('input', { id: 'exp-guest', class: 'inp', maxlength: 20, placeholder: '沒登入的旅伴名字', 'aria-label': '新增沒登入的旅伴', value: f.guestName,
+    oninput: e => { f.guestName = e.target.value; }, onkeydown: e => { if (e.key === 'Enter') { e.preventDefault(); addGuestInForm(); } } });
+  function addGuestInForm() {
+    const id = addGuest(f.guestName); if (!id) return;
+    f.guestName = ''; f.inc[id] = true; if (f.splitMode === 'shares') f.vals[id] = '1';
+    guestIn.value = ''; rerender();
+  }
   // 等焦點移到下一個欄位後再重畫，preserveFocus 才能把焦點放回同一個欄位
   const rerender = () => setTimeout(() => { if (T && T.expForm === f) renderAll(true); }, 0);
   const curs = ['TWD', ...Object.keys(T.trip.rates)];
@@ -1384,7 +1574,7 @@ function expenseForm() {
     });
     const sh = preview && preview.get(u);
     return h('li', { class: on ? '' : 'off' },
-      h('label', { for: 'inc-' + u }, box, h('span', {}, shortName(u))), val,
+      h('label', { for: 'inc-' + u }, box, h('span', {}, shortName(u)), isGuest(u) ? h('span', { class: 'tag' }, '未登入') : null), val,
       h('span', { class: 'share' }, sh != null ? fmtNT(sh) : ''));
   });
   let warn = null;
@@ -1425,6 +1615,7 @@ function expenseForm() {
           rerender();
         } }, v)))),
     h('ul', { class: 'parts' }, partRows),
+    h('div', { class: 'rate-add' }, guestIn, h('button', { type: 'button', class: 'btn small', onclick: addGuestInForm }, '＋ 加旅伴')),
     warn ? h('div', { class: 'note warn' }, warn) : null,
     field('備註', h('textarea', { id: 'exp-note', maxlength: 500, value: f.note, oninput: e => { f.note = e.target.value; } })),
     h('div', { class: 'field' }, h('span', {}, `憑證照片（最多 ${MAX_RECEIPTS} 張）`),
@@ -1445,7 +1636,12 @@ function expenseForm() {
       editing ? (T.confirmExp === f.id
         ? h('button', { class: 'btn small danger solid', type: 'button', onclick: () => { const id = f.id; T.expForm = null; deleteExpense(id); toast('已刪除'); } }, '確定刪除')
         : h('button', { class: 'btn small ghost danger', type: 'button', onclick: () => { T.confirmExp = f.id; rerender(); } }, '刪除')) : null),
-    editing && T.expenses.get(f.id) && T.expenses.get(f.id).by ? h('div', { class: 'byline' }, `由 ${shortName(T.expenses.get(f.id).by)} 記錄`) : null);
+    editing && T.expenses.get(f.id) ? (() => { const e = T.expenses.get(f.id);
+      return h('div', { class: 'byline' }, `${e.by ? `${shortName(e.by)}${e.createdAt > 1e12 ? ` 在 ${fmtWhen(e.createdAt)}` : ''} 建立` : ''}${e.updatedBy && e.updatedAt > e.createdAt + 1000 ? `・最後由 ${shortName(e.updatedBy)} 在 ${fmtWhen(e.updatedAt)} 修改` : ''}`); })() : null,
+    editing ? h('div', { class: 'field' }, h('span', {}, '修改紀錄'),
+      hist === 'loading' || hist == null ? h('p', { class: 'muted' }, '讀取中…')
+        : hist.length ? h('ul', { class: 'hist' }, hist.map(x => histItem(x, false)))
+        : h('div', { class: 'note' }, '這筆是修改紀錄功能加入前記的，還沒有紀錄；之後的修改都會記在這裡。')) : null);
 }
 function ratesBox() {
   const rates = T.trip.rates;
