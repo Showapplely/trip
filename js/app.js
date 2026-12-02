@@ -1,7 +1,7 @@
 // 環島共筆 — 自架版主程式
 import { firebaseConfig } from './firebase-config.js';
 // 更新網站時，把這裡和 index.html 的 ?v= 一起改成新的數字，大家的瀏覽器就會抓新版
-import { EXP_CATS, SPLIT_MODES, rateOf, expenseShares, balances, settle } from './split.js?v=20261130c';
+import { EXP_CATS, SPLIT_MODES, rateOf, expenseShares, balances, settle } from './split.js?v=20261201a';
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
 import {
   getAuth, onAuthStateChanged, signInWithPopup, signInWithRedirect, GoogleAuthProvider, signOut
@@ -366,7 +366,7 @@ function buildPlanner(id) {
     routes: new Map(), routePending: new Set(), fitted: false, subs: [], sch: null,
     view: 'map', expenses: new Map(), expensesLoaded: false, expForm: null, expCat: 'all', expMethod: 'all', confirmExp: null,
     receiptCache: new Map(), receiptLoading: new Set(), settleMethod: {},
-    hist: new Map(), recent: null, mergeAsk: null
+    hist: new Map(), recent: null, mergeAsk: null, calDay: null
   };
   const titleIn = h('input', { id: 'tripTitle', class: 'title-input', maxlength: 40, 'aria-label': '行程名稱' });
   titleIn.addEventListener('change', () => { const v = titleIn.value.trim(); if (v && v !== T.trip.title) writeTrip({ title: v }); else titleIn.value = T.trip.title; });
@@ -1678,17 +1678,71 @@ function calCell(d, dt) {
   const spend = daySpend(d);
   const stops = day.items;
   return h('button', { type: 'button', class: 'cal-cell trip', style: `--dc:${dayColor(d)}`,
-    'aria-label': `第 ${d} 天，${stops.length} 個景點，花費 ${fmtNT(spend)}，在地圖上看這一天`,
-    onclick: () => { T.selDay = d; setView('map'); fitCurrent(); } },
+    'aria-label': `第 ${d} 天，${stops.length} 個景點，花費 ${fmtNT(spend)}，看這天的景點和支出明細`,
+    onclick: () => openCalDay(d) },
     h('span', { class: 'cal-date' }, dt ? h('b', {}, dt.getDate()) : null, h('span', { class: 'cal-d' }, h('span', { class: 'long' }, '第 '), d, h('span', { class: 'long' }, ' 天'))),
     h('ul', {}, stops.slice(0, 5).map(it => h('li', {}, h('time', {}, fmtT(it.arrive)), ' ', it.p.name)),
       stops.length > 5 ? h('li', { class: 'more' }, `還有 ${stops.length - 5} 站`) : null,
       !stops.length ? h('li', { class: 'more' }, '還沒有安排') : null),
     spend ? h('span', { class: 'cal-spend' }, fmtNT(spend)) : null);
 }
+function openCalDay(d) {
+  T.calDay = d; renderAll(true);
+  const el = $('#cal'); if (el) el.scrollTop = 0;
+  const b = $('#calBack'); if (b) b.focus();
+}
+function showDayOnMap(d, pid) {
+  T.calDay = null; T.selDay = d;
+  if (pid) { T.selPlace = pid; T.tab = 'plan'; T.expanded = pid; }
+  setView('map'); fitCurrent();
+}
+function addExpenseOnDay(d) {
+  T.expForm = { ...newDraft(), day: d }; T.tab = 'split'; renderAll(true);
+  setTimeout(() => { const f = $('#expForm'); if (f) f.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); const t = $('#exp-title'); if (t) t.focus(); }, 0);
+}
+// 行事曆點某一天：那天的景點＋支出明細
+function renderCalDay(el, d) {
+  const day = T.sch.days[d - 1], n = T.trip.days;
+  const exps = [...T.expenses.entries()].filter(([, e]) => e.kind === 'expense' && (e.day <= n ? e.day : 0) === d)
+    .sort((a, b) => a[1].createdAt - b[1].createdAt);
+  const total = daySpend(d), missing = exps.filter(([, e]) => expTWD(e) == null).length;
+  const byCat = EXP_CATS.map(c => [c, exps.filter(([, e]) => e.cat === c).reduce((s, [, e]) => s + (expTWD(e) || 0), 0)]).filter(([, v]) => v > 0);
+  el.append(h('div', { class: 'cal-head' },
+    h('button', { id: 'calBack', type: 'button', class: 'btn small', onclick: () => { T.calDay = null; renderAll(true); } }, '← 回月曆'),
+    h('h2', { class: 'calday-title', style: `--dc:${dayColor(d)}` }, h('span', { class: 'cal-d' }, `第 ${d} 天`), dayDate(d) ? ' ' + dayDate(d) : ''),
+    h('span', { class: 'spacer' }),
+    h('span', { class: 'calday-nav' },
+      h('button', { type: 'button', class: 'btn small ghost', disabled: d <= 1, 'aria-label': '前一天', onclick: () => openCalDay(d - 1) }, '‹ 前一天'),
+      h('button', { type: 'button', class: 'btn small ghost', disabled: d >= n, 'aria-label': '後一天', onclick: () => openCalDay(d + 1) }, '後一天 ›'))));
+  const stops = day.items;
+  const placesBox = h('section', { class: 'cal-month calday-box', style: `--dc:${dayColor(d)}` },
+    h('div', { class: 'calday-h' }, h('h3', {}, `景點（${stops.length}）`),
+      h('button', { type: 'button', class: 'btn small', onclick: () => showDayOnMap(d) }, '在地圖上看這天')),
+    stops.length ? h('ol', { class: 'calday-stops' }, stops.map((it, i) => h('li', {},
+      it.leg ? h('div', { class: 'calday-leg' }, `↓ ${MODES[day.mode]} 約 ${fmtDur(it.leg.min)}（${fmtKm(it.leg.km)}）`) : null,
+      h('button', { type: 'button', class: 'calday-stop', onclick: () => showDayOnMap(d, it.id) },
+        h('span', { class: 'calday-n' }, i + 1),
+        h('span', { class: 'calday-main' },
+          h('b', {}, it.p.name),
+          h('small', {}, `${fmtT(it.arrive)} 抵達・停留 ${fmtDur(it.p.stay)}${it.p.address ? '・' + it.p.address : ''}`),
+          it.p.note ? h('small', { class: 'calday-note' }, it.p.note) : null))))) : h('div', { class: 'note' }, '這天還沒有安排景點。'),
+    stops.length ? h('p', { class: 'muted calday-foot' }, `${fmtT(stops[0].arrive)} 出發 → ${fmtT(day.end)} 結束・交通約 ${fmtDur(day.travel)}`) : null);
+  const expBox = h('section', { class: 'cal-month calday-box' },
+    h('div', { class: 'calday-h' }, h('h3', {}, `支出明細（${exps.length}）`),
+      h('button', { type: 'button', class: 'btn small primary', onclick: () => addExpenseOnDay(d) }, '＋ 記一筆')),
+    exps.length ? h('div', { class: 'calday-total' }, h('span', {}, '這天合計'), h('b', {}, fmtNT(total)),
+      missing ? h('small', {}, `（${missing} 筆缺匯率沒算進去）`) : null) : null,
+    byCat.length > 1 ? h('p', { class: 'muted calday-cats' }, byCat.map(([c, v]) => `${c} ${fmtNT(v)}`).join('・')) : null,
+    exps.length ? h('ul', { class: 'exps' }, exps.map(([eid, e]) => expRow(eid, e)))
+      : h('div', { class: 'note' }, '這天還沒有支出。'),
+    exps.length ? h('p', { class: 'muted calday-foot' }, '點一筆可以查看照片、修改或看修改紀錄。') : null);
+  el.append(h('div', { class: 'calday' }, placesBox, expBox));
+}
 function renderCal() {
   const el = $('#cal'); if (!el || T.view !== 'cal') return; el.textContent = '';
   const n = T.trip.days;
+  if (T.calDay && T.calDay > n) T.calDay = null;
+  if (T.calDay) { renderCalDay(el, T.calDay); return; }
   const total = [...Array(n)].reduce((s, _, i) => s + daySpend(i + 1), 0), undated = daySpend(0);
   el.append(h('div', { class: 'cal-head' },
     h('h2', {}, '行事曆'),
