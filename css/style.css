@@ -223,7 +223,7 @@ button { cursor: pointer; }
 .leg::before { content: ""; width: 3px; height: 20px; border-radius: 3px; background: var(--dc); opacity: .4; margin-right: 14px; }
 .leg.est i { font-style: normal; background: var(--butter-soft); color: #9a6200; border-radius: 999px; padding: 0 6px; font-size: 11px; }
 .stop { padding: 2px 8px; }
-.stop-row { display: grid; grid-template-columns: 30px 44px minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 6px; border-radius: 14px; }
+.stop-row { display: grid; grid-template-columns: 16px 30px 44px minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 6px; border-radius: 14px; }
 .stop-row:hover { background: var(--panel-2); }
 .stop.sel .stop-row { background: color-mix(in srgb, var(--dc, var(--pink)) 14%, #fff); }
 .num { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; color: #fff; background: var(--dc); border: 2.5px solid #fff; box-shadow: 0 2px 0 rgba(58,52,86,.15); }
@@ -345,6 +345,23 @@ button { cursor: pointer; }
 .calday-total small { font-size: 12px; color: var(--muted); }
 .calday-cats { margin: 0; font-size: 12px; }
 .calday .exps { padding: 0; }
+.calday-stop-wrap { display: flex; align-items: center; gap: 4px; }
+.calday-stop-wrap .calday-stop { flex: 1; min-width: 0; }
+.calall-day { display: flex; flex-direction: column; gap: 8px; }
+.calall-h { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.calall-h .calday-title { margin: 0; border: 0; background: transparent; padding: 0; font-family: var(--font-display); font-weight: 400; font-size: 19px; color: var(--ink); cursor: pointer; }
+.calall-h button.calday-title:hover { text-decoration: underline; }
+.calall-h .cal-d { background: var(--dc); }
+.calall-h .muted { font-size: 13px; }
+/* 拖曳 */
+.grip { display: grid; place-items: center; width: 16px; height: 30px; color: var(--muted); font-size: 16px; cursor: grab; touch-action: none; user-select: none; border-radius: 6px; flex: none; }
+.grip:hover { background: var(--panel-2); color: var(--ink); }
+body.dragging, body.dragging * { cursor: grabbing !important; user-select: none !important; -webkit-user-select: none !important; }
+.drag-ghost { position: fixed; left: 0; top: 0; z-index: 3000; pointer-events: none; background: #fff; border: 2px solid var(--pink); border-radius: 999px; padding: 4px 12px; font-weight: 700; font-size: 13px; box-shadow: var(--shadow); white-space: nowrap; }
+.drag-src { opacity: .4; }
+[data-drop-day].drop-over { outline: 3px dashed var(--pink); outline-offset: 2px; }
+.drop-before { box-shadow: 0 -3px 0 0 var(--pink); }
+.drop-after { box-shadow: 0 3px 0 0 var(--pink); }
 
 /* ---------- 分帳 ---------- */
 .split-sum { display: flex; align-items: center; gap: 12px; background: var(--butter-soft); border-radius: 20px; padding: 12px 14px; }

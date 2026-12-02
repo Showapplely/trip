@@ -1,7 +1,7 @@
 // 環島共筆 — 自架版主程式
 import { firebaseConfig } from './firebase-config.js';
 // 更新網站時，把這裡和 index.html 的 ?v= 一起改成新的數字，大家的瀏覽器就會抓新版
-import { EXP_CATS, SPLIT_MODES, rateOf, expenseShares, balances, settle } from './split.js?v=20261201a';
+import { EXP_CATS, SPLIT_MODES, rateOf, expenseShares, balances, settle } from './split.js?v=20261202a';
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
 import {
   getAuth, onAuthStateChanged, signInWithPopup, signInWithRedirect, GoogleAuthProvider, signOut
@@ -847,7 +847,7 @@ function renderPlan() {
   }
   for (const day of T.sch.days) {
     const sel = T.selDay === day.d, date = dayDate(day.d);
-    const sec = h('section', { class: 'day' + (sel ? ' sel' : ''), style: `--dc:${dayColor(day.d)}`, 'aria-label': `第 ${day.d} 天` });
+    const sec = h('section', { class: 'day' + (sel ? ' sel' : ''), style: `--dc:${dayColor(day.d)}`, 'aria-label': `第 ${day.d} 天`, 'data-drop-day': day.d });
     const sum = h('div', { class: 'day-sum' });
     if (day.items.length) {
       sum.append(h('span', {}, `${day.items.length} 站・交通 ${fmtDur(day.travel)}・${fmtKm(day.dist)}・${fmtT(toMin(T.trip.startTime))}–${fmtT(day.end)}`));
@@ -873,7 +873,7 @@ function renderPlan() {
     pane.append(sec);
   }
   if (T.sch.unsched.length) {
-    const sec = h('section', { class: 'day' + (T.selDay === 0 ? ' sel' : ''), style: `--dc:${UNSCHED}` });
+    const sec = h('section', { class: 'day' + (T.selDay === 0 ? ' sel' : ''), style: `--dc:${UNSCHED}`, 'data-drop-day': 0 });
     sec.append(h('div', { class: 'day-head' },
       h('button', { type: 'button', class: 'day-title', onclick: () => { T.selDay = T.selDay === 0 ? 'all' : 0; renderAll(); fitCurrent(); } },
         h('span', { class: 'sw' }), '待安排', h('small', {}, `${T.sch.unsched.length} 個地點`)),
@@ -892,8 +892,9 @@ function renderPlan() {
 }
 function stopItem(pid, p, d, idx, total, arrive) {
   const open = T.expanded === pid;
-  const li = h('li', { class: 'stop' + (T.selPlace === pid ? ' sel' : ''), id: 'stop-' + pid, style: `--dc:${dayColor(d)}` });
+  const li = h('li', { class: 'stop' + (T.selPlace === pid ? ' sel' : ''), id: 'stop-' + pid, style: `--dc:${dayColor(d)}`, 'data-drop-pid': pid });
   li.append(h('div', { class: 'stop-row' },
+    grip(pid, p.name),
     h('span', { class: 'num', html: ICONS[p.cat] || ICONS['自訂'], title: p.cat }),
     h('span', { class: 'time' }, arrive != null ? fmtT(arrive) : `#${idx}`),
     h('button', { type: 'button', class: 'stop-name', 'aria-expanded': String(open), onclick: () => { T.expanded = open ? null : pid; selectPlace(pid); } },
@@ -1677,7 +1678,7 @@ function calCell(d, dt) {
   const day = T.sch.days[d - 1];
   const spend = daySpend(d);
   const stops = day.items;
-  return h('button', { type: 'button', class: 'cal-cell trip', style: `--dc:${dayColor(d)}`,
+  return h('button', { type: 'button', class: 'cal-cell trip', style: `--dc:${dayColor(d)}`, 'data-drop-day': d,
     'aria-label': `第 ${d} 天，${stops.length} 個景點，花費 ${fmtNT(spend)}，看這天的景點和支出明細`,
     onclick: () => openCalDay(d) },
     h('span', { class: 'cal-date' }, dt ? h('b', {}, dt.getDate()) : null, h('span', { class: 'cal-d' }, h('span', { class: 'long' }, '第 '), d, h('span', { class: 'long' }, ' 天'))),
@@ -1700,32 +1701,30 @@ function addExpenseOnDay(d) {
   T.expForm = { ...newDraft(), day: d }; T.tab = 'split'; renderAll(true);
   setTimeout(() => { const f = $('#expForm'); if (f) f.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); const t = $('#exp-title'); if (t) t.focus(); }, 0);
 }
-// 行事曆點某一天：那天的景點＋支出明細
-function renderCalDay(el, d) {
-  const day = T.sch.days[d - 1], n = T.trip.days;
-  const exps = [...T.expenses.entries()].filter(([, e]) => e.kind === 'expense' && (e.day <= n ? e.day : 0) === d)
-    .sort((a, b) => a[1].createdAt - b[1].createdAt);
-  const total = daySpend(d), missing = exps.filter(([, e]) => expTWD(e) == null).length;
-  const byCat = EXP_CATS.map(c => [c, exps.filter(([, e]) => e.cat === c).reduce((s, [, e]) => s + (expTWD(e) || 0), 0)]).filter(([, v]) => v > 0);
-  el.append(h('div', { class: 'cal-head' },
-    h('button', { id: 'calBack', type: 'button', class: 'btn small', onclick: () => { T.calDay = null; renderAll(true); } }, '← 回月曆'),
-    h('h2', { class: 'calday-title', style: `--dc:${dayColor(d)}` }, h('span', { class: 'cal-d' }, `第 ${d} 天`), dayDate(d) ? ' ' + dayDate(d) : ''),
-    h('span', { class: 'spacer' }),
-    h('span', { class: 'calday-nav' },
-      h('button', { type: 'button', class: 'btn small ghost', disabled: d <= 1, 'aria-label': '前一天', onclick: () => openCalDay(d - 1) }, '‹ 前一天'),
-      h('button', { type: 'button', class: 'btn small ghost', disabled: d >= n, 'aria-label': '後一天', onclick: () => openCalDay(d + 1) }, '後一天 ›'))));
-  const stops = day.items;
-  const placesBox = h('section', { class: 'cal-month calday-box', style: `--dc:${dayColor(d)}` },
-    h('div', { class: 'calday-h' }, h('h3', {}, `景點（${stops.length}）`),
-      h('button', { type: 'button', class: 'btn small', onclick: () => showDayOnMap(d) }, '在地圖上看這天')),
-    stops.length ? h('ol', { class: 'calday-stops' }, stops.map((it, i) => h('li', {},
-      it.leg ? h('div', { class: 'calday-leg' }, `↓ ${MODES[day.mode]} 約 ${fmtDur(it.leg.min)}（${fmtKm(it.leg.km)}）`) : null,
+const dayExps = d => [...T.expenses.entries()].filter(([, e]) => e.kind === 'expense' && (e.day <= T.trip.days ? e.day : 0) === d)
+  .sort((a, b) => a[1].createdAt - b[1].createdAt);
+function calStopLi(d, it, i, day) {
+  return h('li', { 'data-drop-pid': it.id },
+    it.leg ? h('div', { class: 'calday-leg' }, `↓ ${MODES[day.mode]} 約 ${fmtDur(it.leg.min)}（${fmtKm(it.leg.km)}）`) : null,
+    h('div', { class: 'calday-stop-wrap' },
+      grip(it.id, it.p.name),
       h('button', { type: 'button', class: 'calday-stop', onclick: () => showDayOnMap(d, it.id) },
         h('span', { class: 'calday-n' }, i + 1),
         h('span', { class: 'calday-main' },
           h('b', {}, it.p.name),
           h('small', {}, `${fmtT(it.arrive)} 抵達・停留 ${fmtDur(it.p.stay)}${it.p.address ? '・' + it.p.address : ''}`),
-          it.p.note ? h('small', { class: 'calday-note' }, it.p.note) : null))))) : h('div', { class: 'note' }, '這天還沒有安排景點。'),
+          it.p.note ? h('small', { class: 'calday-note' }, it.p.note) : null))));
+}
+// 某一天的「景點」和「支出明細」兩個框
+function dayBoxes(d) {
+  const day = T.sch.days[d - 1], exps = dayExps(d);
+  const total = daySpend(d), missing = exps.filter(([, e]) => expTWD(e) == null).length;
+  const byCat = EXP_CATS.map(c => [c, exps.filter(([, e]) => e.cat === c).reduce((s, [, e]) => s + (expTWD(e) || 0), 0)]).filter(([, v]) => v > 0);
+  const stops = day.items;
+  const placesBox = h('section', { class: 'cal-month calday-box', style: `--dc:${dayColor(d)}`, 'data-drop-day': d },
+    h('div', { class: 'calday-h' }, h('h3', {}, `景點（${stops.length}）`),
+      h('button', { type: 'button', class: 'btn small', onclick: () => showDayOnMap(d) }, '在地圖上看這天')),
+    stops.length ? h('ol', { class: 'calday-stops' }, stops.map((it, i) => calStopLi(d, it, i, day))) : h('div', { class: 'note' }, '這天還沒有安排景點，可以把其他天的景點拖過來。'),
     stops.length ? h('p', { class: 'muted calday-foot' }, `${fmtT(stops[0].arrive)} 出發 → ${fmtT(day.end)} 結束・交通約 ${fmtDur(day.travel)}`) : null);
   const expBox = h('section', { class: 'cal-month calday-box' },
     h('div', { class: 'calday-h' }, h('h3', {}, `支出明細（${exps.length}）`),
@@ -1734,20 +1733,169 @@ function renderCalDay(el, d) {
       missing ? h('small', {}, `（${missing} 筆缺匯率沒算進去）`) : null) : null,
     byCat.length > 1 ? h('p', { class: 'muted calday-cats' }, byCat.map(([c, v]) => `${c} ${fmtNT(v)}`).join('・')) : null,
     exps.length ? h('ul', { class: 'exps' }, exps.map(([eid, e]) => expRow(eid, e)))
-      : h('div', { class: 'note' }, '這天還沒有支出。'),
-    exps.length ? h('p', { class: 'muted calday-foot' }, '點一筆可以查看照片、修改或看修改紀錄。') : null);
-  el.append(h('div', { class: 'calday' }, placesBox, expBox));
+      : h('div', { class: 'note' }, '這天還沒有支出。'));
+  return h('div', { class: 'calday' }, placesBox, expBox);
+}
+const allBtn = () => h('button', { type: 'button', class: 'btn small', onclick: () => openCalDay('all') }, '全部日期');
+// 行事曆點某一天：那天的景點＋支出明細
+function renderCalDay(el, d) {
+  const n = T.trip.days;
+  el.append(h('div', { class: 'cal-head' },
+    h('button', { id: 'calBack', type: 'button', class: 'btn small', onclick: () => { T.calDay = null; renderAll(true); } }, '← 回月曆'),
+    h('h2', { class: 'calday-title', style: `--dc:${dayColor(d)}` }, h('span', { class: 'cal-d' }, `第 ${d} 天`), dayDate(d) ? ' ' + dayDate(d) : ''),
+    h('span', { class: 'spacer' }),
+    h('span', { class: 'calday-nav' },
+      h('button', { type: 'button', class: 'btn small ghost', disabled: d <= 1, 'aria-label': '前一天', onclick: () => openCalDay(d - 1) }, '‹ 前一天'),
+      h('button', { type: 'button', class: 'btn small ghost', disabled: d >= n, 'aria-label': '後一天', onclick: () => openCalDay(d + 1) }, '後一天 ›'),
+      allBtn())));
+  el.append(dayBoxes(d));
+  el.append(h('p', { class: 'muted calday-foot' }, '點支出可以查看照片、修改或看修改紀錄；按住景點左邊的 ⠿ 可以拖到其他天。'));
+}
+// 全部日期：每一天的景點＋支出，一次列出
+function renderCalAll(el) {
+  const n = T.trip.days;
+  const total = [...Array(n)].reduce((s, _, i) => s + daySpend(i + 1), 0), undated = daySpend(0);
+  el.append(h('div', { class: 'cal-head' },
+    h('button', { id: 'calBack', type: 'button', class: 'btn small', onclick: () => { T.calDay = null; renderAll(true); } }, '← 回月曆'),
+    h('h2', {}, '全部日期'),
+    h('span', { class: 'muted' }, `${n} 天・${T.places.size} 個地點・花費 ${fmtNT(total + undated)}`)));
+  el.append(h('p', { class: 'muted calday-foot' }, '按住景點左邊的 ⠿ 拖到其他天，或拖到同一天的其他位置調整順序。'));
+  for (let d = 1; d <= n; d++) {
+    const day = T.sch.days[d - 1], sp = daySpend(d);
+    el.append(h('section', { class: 'calall-day', style: `--dc:${dayColor(d)}` },
+      h('div', { class: 'calall-h' },
+        h('button', { type: 'button', class: 'calday-title linkish', onclick: () => openCalDay(d), title: '只看這一天' },
+          h('span', { class: 'cal-d' }, `第 ${d} 天`), dayDate(d) ? ' ' + dayDate(d) : ''),
+        h('span', { class: 'muted' }, `${day.items.length} 個景點・${fmtNT(sp)}`)),
+      dayBoxes(d)));
+  }
+  const und = dayExps(0), uns = T.sch.unsched;
+  if (und.length || uns.length) {
+    el.append(h('section', { class: 'calall-day', style: `--dc:${UNSCHED}` },
+      h('div', { class: 'calall-h' }, h('h3', { class: 'calday-title' }, h('span', { class: 'cal-d' }, '不分天'))),
+      h('div', { class: 'calday' },
+        h('section', { class: 'cal-month calday-box', 'data-drop-day': 0 },
+          h('div', { class: 'calday-h' }, h('h3', {}, `待安排的景點（${uns.length}）`)),
+          uns.length ? h('ol', { class: 'calday-stops' }, uns.map(([pid, p]) => h('li', { 'data-drop-pid': pid },
+            h('div', { class: 'calday-stop-wrap' }, grip(pid, p.name),
+              h('button', { type: 'button', class: 'calday-stop', onclick: () => showDayOnMap(0, pid) },
+                h('span', { class: 'calday-main' }, h('b', {}, p.name), p.address ? h('small', {}, p.address) : null))))))
+            : h('div', { class: 'note' }, '沒有待安排的景點。')),
+        h('section', { class: 'cal-month calday-box' },
+          h('div', { class: 'calday-h' }, h('h3', {}, `不分天的支出（${und.length}）`)),
+          und.length ? h('div', { class: 'calday-total' }, h('span', {}, '合計'), h('b', {}, fmtNT(undated))) : null,
+          und.length ? h('ul', { class: 'exps' }, und.map(([eid, e]) => expRow(eid, e))) : h('div', { class: 'note' }, '沒有不分天的支出。')))));
+  }
+}
+
+/* ---------- 拖曳景點換天／換順序（滑鼠和手指都可以） ---------- */
+// 可以放的地方標 data-drop-day；裡面的景點標 data-drop-pid，用來決定插在哪個位置
+let drag = null;
+function grip(pid, name) {
+  return h('span', { class: 'grip', title: '按住拖到其他天', 'aria-hidden': 'true', onpointerdown: e => startDrag(e, pid, name) }, '⠿');
+}
+function startDrag(e, pid, name) {
+  if (e.button !== 0 || drag) return;
+  e.preventDefault();
+  drag = { pid, name, x0: e.clientX, y0: e.clientY, x: e.clientX, y: e.clientY, on: false, ghost: null, box: null, before: null, raf: 0 };
+  document.addEventListener('pointermove', dragMove);
+  document.addEventListener('pointerup', dragEnd);
+  document.addEventListener('pointercancel', dragCancel);
+}
+function clearDropMarks() {
+  document.querySelectorAll('.drop-over, .drop-before, .drop-after').forEach(el => el.classList.remove('drop-over', 'drop-before', 'drop-after'));
+}
+function dragMove(e) {
+  if (!drag) return;
+  drag.x = e.clientX; drag.y = e.clientY;
+  if (!drag.on) {
+    if (Math.hypot(drag.x - drag.x0, drag.y - drag.y0) < 6) return;
+    drag.on = true;
+    drag.ghost = h('div', { class: 'drag-ghost' }, '⠿ ', drag.name);
+    document.body.append(drag.ghost); document.body.classList.add('dragging');
+    document.querySelectorAll(`[data-drop-pid="${drag.pid}"]`).forEach(el => el.classList.add('drag-src'));
+    drag.raf = requestAnimationFrame(dragScroll);
+  }
+  drag.ghost.style.transform = `translate(${drag.x + 14}px, ${drag.y + 10}px)`;
+  dragTarget();
+}
+function dragTarget() {
+  clearDropMarks();
+  const under = document.elementFromPoint(drag.x, drag.y);
+  const box = under && under.closest('[data-drop-day]');
+  drag.box = box; drag.before = null;
+  if (!box) return;
+  box.classList.add('drop-over');
+  const items = [...box.querySelectorAll('[data-drop-pid]')].filter(el => el.dataset.dropPid !== drag.pid);
+  const next = items.find(el => { const r = el.getBoundingClientRect(); return drag.y < r.top + r.height / 2; });
+  if (next) { drag.before = next.dataset.dropPid; next.classList.add('drop-before'); }
+  else if (items.length) items[items.length - 1].classList.add('drop-after');
+}
+// 拖到捲動區的上下邊緣時自動捲動
+function dragScroll() {
+  if (!drag || !drag.on) return;
+  let el = document.elementFromPoint(drag.x, drag.y);
+  while (el && el !== document.body) {
+    const st = getComputedStyle(el);
+    if (/(auto|scroll)/.test(st.overflowY) && el.scrollHeight > el.clientHeight + 1) break;
+    el = el.parentElement;
+  }
+  const sc = el && el !== document.body ? el : document.scrollingElement;
+  const r = sc === document.scrollingElement ? { top: 0, bottom: innerHeight } : sc.getBoundingClientRect();
+  const edge = 48, sp = drag.y < r.top + edge ? -(r.top + edge - drag.y) : drag.y > r.bottom - edge ? drag.y - (r.bottom - edge) : 0;
+  if (sp) { sc.scrollTop += Math.max(-24, Math.min(24, sp / 2)); dragTarget(); }
+  drag.raf = requestAnimationFrame(dragScroll);
+}
+function dragStop() {
+  document.removeEventListener('pointermove', dragMove);
+  document.removeEventListener('pointerup', dragEnd);
+  document.removeEventListener('pointercancel', dragCancel);
+  if (drag) { cancelAnimationFrame(drag.raf); if (drag.ghost) drag.ghost.remove(); }
+  document.body.classList.remove('dragging');
+  document.querySelectorAll('.drag-src').forEach(el => el.classList.remove('drag-src'));
+  clearDropMarks();
+}
+function dragCancel() { dragStop(); drag = null; }
+function dragEnd() {
+  const d = drag; dragStop(); drag = null;
+  if (!d || !d.on) return;
+  // 放開後瀏覽器可能補一個 click，不要讓它觸發底下的按鈕
+  const eat = ev => { ev.stopPropagation(); ev.preventDefault(); };
+  document.addEventListener('click', eat, true); setTimeout(() => document.removeEventListener('click', eat, true), 0);
+  if (d.box && T) dropPlace(d.pid, +d.box.dataset.dropDay, d.before);
+}
+function dropPlace(pid, day, beforePid) {
+  const p = T.places.get(pid); if (!p) return;
+  day = Math.max(0, Math.min(T.trip.days, day | 0));
+  const from = effDay(p);
+  const ids = dayList(day).map(([k]) => k).filter(k => k !== pid);
+  let i = beforePid ? ids.indexOf(beforePid) : -1; if (i < 0) i = ids.length;
+  ids.splice(i, 0, pid);
+  ids.forEach((k, idx) => {
+    const q = T.places.get(k);
+    if (k === pid) { if (q.order !== idx + 1 || q.day !== day) writePlace(k, { ...q, day, order: idx + 1 }); }
+    else if (q.order !== idx + 1) writePlace(k, { ...q, order: idx + 1 });
+  });
+  renderAll(true);
+  if (from !== day) toast(`已把「${p.name}」移到${day ? `第 ${day} 天` : '待安排'}`);
 }
 function renderCal() {
-  const el = $('#cal'); if (!el || T.view !== 'cal') return; el.textContent = '';
+  const el = $('#cal'); if (!el || T.view !== 'cal') return;
+  const top = el.scrollTop; el.textContent = '';
+  renderCalBody(el);
+  el.scrollTop = top;
+}
+function renderCalBody(el) {
   const n = T.trip.days;
-  if (T.calDay && T.calDay > n) T.calDay = null;
+  if (typeof T.calDay === 'number' && T.calDay > n) T.calDay = null;
+  if (T.calDay === 'all') { renderCalAll(el); return; }
   if (T.calDay) { renderCalDay(el, T.calDay); return; }
   const total = [...Array(n)].reduce((s, _, i) => s + daySpend(i + 1), 0), undated = daySpend(0);
   el.append(h('div', { class: 'cal-head' },
     h('h2', {}, '行事曆'),
     h('span', { class: 'muted' }, `${n} 天・${T.places.size} 個地點・花費 ${fmtNT(total + undated)}${undated ? `（不分天 ${fmtNT(undated)}）` : ''}`),
     h('span', { class: 'spacer' }),
+    allBtn(),
     h('label', { class: 'cal-start' }, '出發日', h('input', { id: 'calStart', type: 'date', class: 'inp', value: T.trip.startDate, onchange: e => writeTrip({ startDate: e.target.value }) }))));
   if (!T.trip.startDate) {
     el.append(h('div', { class: 'note' }, '設定出發日後，會用月曆顯示每一天。'));
