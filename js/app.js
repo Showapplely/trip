@@ -1,7 +1,8 @@
 // 環島共筆 — 自架版主程式
 import { firebaseConfig } from './firebase-config.js';
 // 更新網站時，把這裡和 index.html 的 ?v= 一起改成新的數字，大家的瀏覽器就會抓新版
-import { EXP_CATS, SPLIT_MODES, rateOf, expenseShares, balances, settle } from './split.js?v=20261202b';
+import { EXP_CATS, SPLIT_MODES, rateOf, expenseShares, balances, settle, personSpend, budgetStatus, twdPer, toCSV } from './split.js?v=20261202e';
+import { buildICS, taipeiTime } from './ics.js?v=20261202e';
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
 import {
   getAuth, onAuthStateChanged, signInWithPopup, signInWithRedirect, GoogleAuthProvider, signOut
@@ -91,7 +92,15 @@ function estimateLeg(a, b, mode) {
   let min;
   if (mode === 'car') min = road / (road < 10 ? 28 : road < 40 ? 45 : 70) * 60 + 5;
   else if (mode === 'scooter') min = road / (road < 10 ? 30 : road < 40 ? 40 : 45) * 60 + 3;
-  else if (mode === 'transit') min = road / (road < 8 ? 18 : road < 50 ? 40 : road < 150 ? 75 : 140) * 60 + (road < 8 ? 8 : 20);
+  else if (mode === 'transit') {
+    // 大眾運輸：乘車時間＋兩頭走路到車站（約 10 分）＋等車；很近的話直接走路比較快
+    const walk = haversine(a, b) * 1.25 / 4.5 * 60;
+    const ride = road / (road < 8 ? 18 : road < 50 ? 35 : road < 150 ? 75 : 140) * 60;
+    const wait = road < 8 ? 8 : road < 50 ? 12 : 20;
+    if (walk <= 20) return { km: haversine(a, b) * 1.25, min: Math.max(5, Math.round(walk / 5) * 5), est: true, walkOnly: true };
+    min = ride + 10 + wait;
+    return { km: road, min: Math.max(5, Math.round(min / 5) * 5), est: true, parts: { ride: Math.round(ride), walk: 10, wait } };
+  }
   else min = road / 4.5 * 60;
   return { km: road, min: Math.max(5, Math.round(min / 5) * 5), est: true };
 }
@@ -135,6 +144,8 @@ function avatar(url, name) {
 function route() {
   clearSubs(); stopHeartbeat(); destroyMap();
   if (!configured) return viewSetup();
+  const pv = /^#\/view\/([A-Za-z0-9]{16,40})$/.exec(location.hash);
+  if (pv) return viewPublic(pv[1]);
   if (!authReady) return mount(h('div', { class: 'boot' }, '載入中…'));
   if (!me) return viewLogin();
   const m = /^#\/trip\/([A-Za-z0-9]{10,40})$/.exec(location.hash);
@@ -211,7 +222,7 @@ function viewHome() {
       const acts = h('div', { class: 'acts' });
       if (confirm === t.id) {
         acts.append(h('button', { class: 'btn small', type: 'button', onclick: () => { confirm = null; render(); } }, '取消'),
-          h('button', { class: 'btn small danger solid', type: 'button', onclick: () => (own ? deleteTrip(t.id) : leaveTrip(t.id)).then(() => toast(own ? '已刪除行程' : '已離開行程')).catch(e => toast(errMsg(e))) }, own ? '確定刪除' : '確定離開'));
+          h('button', { class: 'btn small danger solid', type: 'button', onclick: () => (own ? deleteTrip(t.id, t.publicId) : leaveTrip(t.id)).then(() => toast(own ? '已刪除行程' : '已離開行程')).catch(e => toast(errMsg(e))) }, own ? '確定刪除' : '確定離開'));
       } else acts.append(h('button', { class: 'btn small ghost danger', type: 'button', onclick: () => { confirm = t.id; render(); } }, own ? '刪除' : '離開'));
       list.append(h('article', { class: 'trip-card' },
         h('span', { class: 'tape', style: `background:${TAPES[i % TAPES.length]}` }),
@@ -238,8 +249,9 @@ async function createTrip(title) {
   return ref.id;
 }
 const memberInfo = () => ({ name: (me.displayName || '旅人').slice(0, 60), photo: (me.photoURL || '').slice(0, 500), lastSeen: serverTimestamp() });
-async function deleteTrip(id) {
-  for (const sub of ['places', 'receipts', 'expenses', 'history', 'members']) {
+async function deleteTrip(id, publicId) {
+  if (publicId) await deleteDoc(doc(db, 'public', publicId)).catch(() => {});
+  for (const sub of ['places', 'receipts', 'expenses', 'history', 'todos', 'votes', 'comments', 'members']) {
     const snap = await getDocs(collection(db, 'trips', id, sub));
     const docs = sub === 'members' ? snap.docs.filter(d => d.id !== me.uid).concat(snap.docs.filter(d => d.id === me.uid)) : snap.docs;
     for (let i = 0; i < docs.length; i += 400) {
@@ -314,8 +326,22 @@ function normTrip(t) {
   const payMethods = Array.isArray(t.payMethods) && t.payMethods.length ? cleanList(t.payMethods, 30) : null;
   const guests = {};
   if (t.guests && typeof t.guests === 'object') for (const [k, v] of Object.entries(t.guests)) if (/^g_[A-Za-z0-9]{4,30}$/.test(k) && typeof v === 'string' && v.trim()) guests[k] = v.trim().slice(0, 20);
+  // 預算：整趟 total、每天 perDay、每個人 people{uid}、每個分類 cats{類別}，都是台幣，沒填就沒有
+  const budget = {}, B = t.budget && typeof t.budget === 'object' ? t.budget : {};
+  if (+B.total > 0) budget.total = +B.total;
+  if (+B.perDay > 0) budget.perDay = +B.perDay;
+  for (const k of ['people', 'cats']) if (B[k] && typeof B[k] === 'object') {
+    const m = {}; for (const [a, v] of Object.entries(B[k])) if (+v > 0) m[a] = +v;
+    if (Object.keys(m).length) budget[k] = m;
+  }
+  // 每天從哪出發 dayStart{天: 'auto'|'none'|地點id}、每天出發時間 dayTimes{天: 'HH:MM'}、手動交通時間 legMin{抵達的地點id: 分鐘}
+  const dayStart = {}, dayTimes = {}, legMin = {};
+  if (t.dayStart && typeof t.dayStart === 'object') for (const [k, v] of Object.entries(t.dayStart)) if (/^\d{1,2}$/.test(k) && typeof v === 'string' && v.length <= 40) dayStart[k] = v;
+  if (t.dayTimes && typeof t.dayTimes === 'object') for (const [k, v] of Object.entries(t.dayTimes)) if (/^\d{1,2}$/.test(k) && /^\d{2}:\d{2}$/.test(v)) dayTimes[k] = v;
+  if (t.legMin && typeof t.legMin === 'object') for (const [k, v] of Object.entries(t.legMin)) if (+v > 0 && +v <= 1440) legMin[k] = Math.round(+v);
+  const publicId = typeof t.publicId === 'string' && /^[A-Za-z0-9]{16,40}$/.test(t.publicId) ? t.publicId : '';
   return {
-    rates, methods, payMethods, guests,
+    rates, methods, payMethods, guests, budget, dayStart, dayTimes, legMin, publicId,
     title: typeof t.title === 'string' && t.title.trim() ? t.title : '未命名行程',
     startDate: /^\d{4}-\d{2}-\d{2}$/.test(t.startDate || '') ? t.startDate : '',
     days: Math.min(14, Math.max(1, Math.round(+t.days || 3))),
@@ -366,7 +392,8 @@ function buildPlanner(id) {
     routes: new Map(), routePending: new Set(), fitted: false, subs: [], sch: null,
     view: 'map', expenses: new Map(), expensesLoaded: false, expForm: null, expCat: 'all', expMethod: 'all', confirmExp: null,
     receiptCache: new Map(), receiptLoading: new Set(), settleMethod: {},
-    hist: new Map(), recent: null, mergeAsk: null, calDay: null
+    hist: new Map(), recent: null, mergeAsk: null, calDay: null, personOpen: null, fxPreview: null, fxBusy: false, legEdit: null, weather: new Map(),
+    todos: new Map(), todosLoaded: false, todoForm: null, votes: new Map(), comments: new Map(), unschedByVotes: false, pubLast: '', pubTimer: null
   };
   const titleIn = h('input', { id: 'tripTitle', class: 'title-input', maxlength: 40, 'aria-label': '行程名稱' });
   titleIn.addEventListener('change', () => { const v = titleIn.value.trim(); if (v && v !== T.trip.title) writeTrip({ title: v }); else titleIn.value = T.trip.title; });
@@ -391,9 +418,11 @@ function buildPlanner(id) {
         h('div', { class: 'tabs', role: 'tablist' },
           h('button', { id: 'tab-plan', role: 'tab', type: 'button', onclick: () => { T.tab = 'plan'; renderAll(); } }, '行程手帳'),
           h('button', { id: 'tab-find', role: 'tab', type: 'button', onclick: () => { T.tab = 'find'; renderAll(); setTimeout(() => searchIn.focus(), 0); } }, '找地點'),
-          h('button', { id: 'tab-split', role: 'tab', type: 'button', onclick: () => { T.tab = 'split'; renderAll(); } }, '分帳')),
+          h('button', { id: 'tab-split', role: 'tab', type: 'button', onclick: () => { T.tab = 'split'; renderAll(); } }, '分帳'),
+          h('button', { id: 'tab-todo', role: 'tab', type: 'button', onclick: () => { T.tab = 'todo'; renderAll(); } }, '清單', h('span', { class: 'tab-n', id: 'todoCount' }))),
         h('div', { class: 'pane', id: 'planPane', role: 'tabpanel' }),
         h('div', { class: 'pane', id: 'splitPane', role: 'tabpanel', hidden: true }),
+        h('div', { class: 'pane', id: 'todoPane', role: 'tabpanel', hidden: true }),
         h('div', { class: 'pane', id: 'findPane', role: 'tabpanel', hidden: true },
           searchForm,
           h('div', { class: 'addto' }, h('label', { for: 'addTarget' }, '加入到'), h('select', { id: 'addTarget', onchange: e => { T.addTarget = +e.target.value; } }),
@@ -422,6 +451,23 @@ function buildPlanner(id) {
     T.expenses = m; T.expensesLoaded = true;
     renderAll(true);
   }, e => { if (T) { T.expensesLoaded = true; toast(errMsg(e)); renderAll(true); } }));
+  T.subs.push(onSnapshot(collection(db, 'trips', id, 'todos'), snap => {
+    if (!T) return;
+    const m = new Map();
+    for (const d of snap.docs) { const t = normTodo(d.data()); if (t) m.set(d.id, t); }
+    T.todos = m; T.todosLoaded = true; renderAll(true);
+  }, e => { if (T) { T.todosLoaded = true; toast(errMsg(e)); } }));
+  T.subs.push(onSnapshot(collection(db, 'trips', id, 'votes'), snap => {
+    if (!T) return;
+    T.votes = new Map(snap.docs.map(d => [d.id, Array.isArray(d.data().uids) ? d.data().uids.filter(u => typeof u === 'string') : []]));
+    renderAll(true);
+  }, () => {}));
+  T.subs.push(onSnapshot(collection(db, 'trips', id, 'comments'), snap => {
+    if (!T) return;
+    const m = new Map();
+    for (const d of snap.docs) { const c = d.data(); if (c && typeof c.text === 'string' && typeof c.placeId === 'string') m.set(d.id, { placeId: c.placeId, text: c.text.slice(0, 500), by: String(c.by || ''), createdAt: +c.createdAt || 0 }); }
+    T.comments = m; renderAll(true);
+  }, () => {}));
   startHeartbeat(id);
 }
 
@@ -473,10 +519,10 @@ function renderRoutes() {
   if (!map || !T || !T.sch) return;
   T.routeLayer.clearLayers();
   for (const day of T.sch.days) {
-    if (day.items.length < 2) continue;
+    if (day.pts.length < 2) continue;
     const dim = T.selDay !== 'all' && T.selDay !== day.d;
     const r = day.route && !day.route.error ? day.route : null;
-    const latlngs = r ? r.geom : day.items.map(({ p }) => [p.lat, p.lng]);
+    const latlngs = r ? r.geom : day.pts.map(({ p }) => [p.lat, p.lng]);
     const dash = !r || day.mode === 'transit' ? '2 10' : null;
     L.polyline(latlngs, { color: '#ffffff', weight: 9, opacity: dim ? 0.2 : 0.9, lineCap: 'round', lineJoin: 'round', interactive: false }).addTo(T.routeLayer);
     L.polyline(latlngs, { color: dayColor(day.d), weight: 5, opacity: dim ? 0.2 : 0.95, dashArray: dash, lineCap: 'round', lineJoin: 'round', interactive: false }).addTo(T.routeLayer);
@@ -564,13 +610,13 @@ async function fetchRoutes() {
   if (!T) return;
   const tripId = T.id;
   for (const day of T.sch.days) {
-    if (day.items.length < 2 || day.mode === 'transit' || day.items.length > 25) continue;
-    const key = routeKey(day.mode, day.items);
+    if (day.pts.length < 2 || day.mode === 'transit' || day.pts.length > 25) continue;
+    const key = routeKey(day.mode, day.pts);
     const cached = T.routes.get(key);
     if ((cached && !(cached.error && Date.now() - cached.at > 60000)) || T.routePending.has(key)) continue;
     T.routePending.add(key);
     const prof = day.mode === 'walk' ? 'routed-foot' : 'routed-car';
-    const coords = day.items.map(({ p }) => `${p.lng.toFixed(6)},${p.lat.toFixed(6)}`).join(';');
+    const coords = day.pts.map(({ p }) => `${p.lng.toFixed(6)},${p.lat.toFixed(6)}`).join(';');
     const wait = Math.max(0, lastRoute + 1100 - Date.now()); if (wait) await sleep(wait);
     lastRoute = Date.now();
     let val;
@@ -598,36 +644,63 @@ function dayDate(d) {
   dt.setDate(dt.getDate() + d - 1);
   return `${dt.getMonth() + 1}/${dt.getDate()}（${'日一二三四五六'[dt.getDay()]}）`;
 }
+// 這天從哪裡出發：設定 'auto'（預設，前一天最後一站如果是住宿就從那裡）、'none'、或某個地點 id
+function dayStartOf(d, prevList) {
+  const set = T.trip.dayStart[d] || 'auto';
+  if (set === 'none') return null;
+  if (set !== 'auto') { const p = T.places.get(set); return p ? { id: set, p, auto: false } : null; }
+  const last = prevList && prevList[prevList.length - 1];
+  return last && last[1].cat === '住宿' ? { id: last[0], p: last[1], auto: true } : null;
+}
+const dayStartTime = d => T.trip.dayTimes[d] || T.trip.startTime;
 function computeSchedule() {
   const days = [], pos = new Map();
+  let prevList = null;
   for (let d = 1; d <= T.trip.days; d++) {
     const mode = T.trip.dayModes[d] || 'car';
     const list = dayList(d);
-    const route = list.length >= 2 && mode !== 'transit' ? T.routes.get(routeKey(mode, list.map(([, p]) => ({ p })))) : null;
-    let t = toMin(T.trip.startTime), travel = 0, dist = 0;
+    let start = list.length ? dayStartOf(d, prevList) : null;
+    if (start && list.some(([id]) => id === start.id)) start = null; // 住宿本身就排在這天裡，就不另外加起點
+    prevList = list;
+    const pts = [...(start ? [{ p: start.p }] : []), ...list.map(([, p]) => ({ p }))];
+    const route = pts.length >= 2 && mode !== 'transit' ? T.routes.get(routeKey(mode, pts)) : null;
+    let t = toMin(dayStartTime(d)), travel = 0, dist = 0;
+    const off = start ? 1 : 0;
     const items = list.map(([id, p], i) => {
       let leg = null;
-      if (i > 0) {
-        const prev = list[i - 1][1];
-        const rl = route && !route.error && route.legs[i - 1];
+      const from = i > 0 ? list[i - 1][1] : start ? start.p : null;
+      if (from) {
+        const rl = route && !route.error && route.legs[i - 1 + off];
         if (rl) {
           const factor = mode === 'scooter' ? 1.1 : 1, extra = mode === 'car' ? 5 : mode === 'scooter' ? 2 : 0;
           leg = { km: rl.m / 1000, min: Math.max(5, Math.ceil((rl.sec * factor / 60 + extra) / 5) * 5), est: false };
-        } else leg = estimateLeg(prev, p, mode);
+        } else leg = estimateLeg(from, p, mode);
+        const own = T.trip.legMin[id];
+        if (own > 0) leg = { ...leg, min: own, auto: leg.min, own: true };
+        leg.from = from;
         t += leg.min; travel += leg.min; dist += leg.km;
       }
       const arrive = t; t += p.stay;
       pos.set(id, { d, idx: i + 1, arrive });
       return { id, p, leg, arrive };
     });
-    days.push({ d, mode, items, travel, dist, end: t, route, loading: route == null && list.length >= 2 && mode !== 'transit' });
+    days.push({ d, mode, items, start, pts, depart: toMin(dayStartTime(d)), travel, dist, end: t, route, loading: route == null && pts.length >= 2 && mode !== 'transit' });
   }
   const unsched = dayList(0);
   unsched.forEach(([id], i) => pos.set(id, { d: 0, idx: i + 1 }));
   return { days, unsched, pos };
 }
+// 單一段路的 Google 地圖導航（大眾運輸用來看班次）
+function legUrl(a, b, mode) {
+  const u = new URL('https://www.google.com/maps/dir/');
+  u.searchParams.set('api', '1');
+  u.searchParams.set('origin', `${a.lat.toFixed(6)},${a.lng.toFixed(6)}`);
+  u.searchParams.set('destination', `${b.lat.toFixed(6)},${b.lng.toFixed(6)}`);
+  u.searchParams.set('travelmode', { car: 'driving', scooter: 'driving', walk: 'walking', transit: 'transit' }[mode]);
+  return u.toString();
+}
 function gmapsUrl(day) {
-  const pts = day.items.map(({ p }) => `${p.lat.toFixed(6)},${p.lng.toFixed(6)}`);
+  const pts = day.pts.map(({ p }) => `${p.lat.toFixed(6)},${p.lng.toFixed(6)}`);
   const u = new URL('https://www.google.com/maps/dir/');
   u.searchParams.set('api', '1');
   u.searchParams.set('origin', pts[0]);
@@ -797,8 +870,9 @@ function renderAll(fromRoute) {
   preserveFocus(() => {
     const ti = $('#tripTitle'); if (ti && document.activeElement !== ti) ti.value = T.trip.title;
     document.title = T.trip.title + '・環島共筆';
-    renderChips(); renderPlan(); renderFind(); renderSplit(); renderCal(); renderCard(); renderBanner(); renderTabs();
+    renderChips(); renderPlan(); renderFind(); renderSplit(); renderCal(); renderTodo(); renderCard(); renderBanner(); renderTabs();
   });
+  schedulePublish();
   renderMarkers(); renderRoutes();
   if (!fromRoute) scheduleRoutes();
 }
@@ -850,22 +924,25 @@ function renderPlan() {
     const sec = h('section', { class: 'day' + (sel ? ' sel' : ''), style: `--dc:${dayColor(day.d)}`, 'aria-label': `第 ${day.d} 天`, 'data-drop-day': day.d });
     const sum = h('div', { class: 'day-sum' });
     if (day.items.length) {
-      sum.append(h('span', {}, `${day.items.length} 站・交通 ${fmtDur(day.travel)}・${fmtKm(day.dist)}・${fmtT(toMin(T.trip.startTime))}–${fmtT(day.end)}`));
+      sum.append(h('span', {}, `${day.items.length} 站・交通 ${fmtDur(day.travel)}・${fmtKm(day.dist)}・${fmtT(day.depart)}–${fmtT(day.end)}`));
       if (day.loading) sum.append(h('span', {}, '路線計算中…'));
-      if (day.items.length >= 2) sum.append(h('a', { href: gmapsUrl(day), target: '_blank', rel: 'noopener' }, 'Google 地圖導航 ↗'));
+      if (day.pts.length >= 2) sum.append(h('a', { href: gmapsUrl(day), target: '_blank', rel: 'noopener' }, 'Google 地圖導航 ↗'));
       if (day.items.length >= 3) sum.append(h('button', { type: 'button', class: 'linkish', disabled: !!T.optimizing, onclick: () => optimizeDay(day.d) }, '✨ 幫我排順序'));
     } else sum.append(h('span', {}, '還沒有安排'));
     sec.append(h('div', { class: 'day-head' },
       h('button', { type: 'button', class: 'day-title', title: '在地圖上只看這一天', onclick: () => { T.selDay = sel ? 'all' : day.d; renderAll(); fitCurrent(); } },
         h('span', { class: 'sw' }), `第 ${day.d} 天`, date ? h('small', {}, date) : null),
       modeSelect(day.d, day.mode), sum));
+    sec.append(dayStartBox(day));
     const ob = optimBox(day); if (ob) sec.append(ob);
     if (!day.items.length) sec.append(h('div', { class: 'empty-day' }, '從「待安排」或「找地點」把地點排進這一天。'));
     else {
       const ul = h('ul', { class: 'stops' });
+      if (day.start) ul.append(h('li', { class: 'start-stop' },
+        h('span', { class: 'num start-ic', 'aria-hidden': 'true' }, '🏨'), h('span', { class: 'time' }, fmtT(day.depart)),
+        h('span', { class: 'start-name' }, h('b', {}, `從「${day.start.p.name}」出發`), h('small', {}, day.start.auto ? '前一晚的住宿（自動）' : '指定的住宿'))));
       day.items.forEach((it, i) => {
-        if (it.leg) ul.append(h('li', { class: 'leg' + (it.leg.est ? ' est' : ''), 'aria-hidden': 'true' },
-          `${MODES[day.mode]} ${fmtDur(it.leg.min)}・${fmtKm(it.leg.km)}`, it.leg.est ? h('i', {}, '估算') : null));
+        if (it.leg) ul.append(legRow(day, it));
         ul.append(stopItem(it.id, it.p, day.d, i + 1, day.items.length, it.arrive));
       });
       sec.append(ul);
@@ -877,31 +954,91 @@ function renderPlan() {
     sec.append(h('div', { class: 'day-head' },
       h('button', { type: 'button', class: 'day-title', onclick: () => { T.selDay = T.selDay === 0 ? 'all' : 0; renderAll(); fitCurrent(); } },
         h('span', { class: 'sw' }), '待安排', h('small', {}, `${T.sch.unsched.length} 個地點`)),
-      h('div', { class: 'day-sum' }, '想去、但還沒決定哪天的地方')));
+      h('div', { class: 'day-sum' }, '想去、但還沒決定哪天的地方',
+        h('button', { type: 'button', class: 'linkish', 'aria-pressed': String(T.unschedByVotes), onclick: () => { T.unschedByVotes = !T.unschedByVotes; renderAll(); } },
+          T.unschedByVotes ? '👍 照票數排（按一下改回原本順序）' : '👍 照票數排'))));
     const ul = h('ul', { class: 'stops' });
-    T.sch.unsched.forEach(([pid, p], i) => ul.append(stopItem(pid, p, 0, i + 1, T.sch.unsched.length, null)));
+    const uns = T.unschedByVotes ? [...T.sch.unsched].sort((a, b) => (T.votes.get(b[0]) || []).length - (T.votes.get(a[0]) || []).length) : T.sch.unsched;
+    uns.forEach(([pid, p], i) => ul.append(stopItem(pid, p, 0, i + 1, uns.length, null, T.unschedByVotes)));
     sec.append(ul); pane.append(sec);
   }
   pane.append(h('h2', { class: 'section-h' }, '備份與分享'),
     h('div', { class: 'backup' },
       h('button', { class: 'btn small', type: 'button', onclick: copyText }, '複製文字行程'),
+      h('button', { class: 'btn small', type: 'button', onclick: exportICS }, '加到行事曆 .ics'),
+      h('button', { class: 'btn small', type: 'button', onclick: () => printTrip(T.printCost) }, '列印／存 PDF'),
+      h('label', { class: 'print-opt' }, h('input', { id: 'printCost', type: 'checkbox', checked: !!T.printCost, onchange: e => { T.printCost = e.target.checked; } }), '列印時包含花費'),
+      publicBox(),
       h('button', { class: 'btn small', type: 'button', onclick: () => download('txt') }, '下載 .txt'),
       h('button', { class: 'btn small', type: 'button', onclick: () => download('json') }, '下載備份 .json'),
       h('label', { class: 'btn small', for: 'importFile' }, '匯入 .json', h('input', { id: 'importFile', type: 'file', accept: '.json,application/json', hidden: true, onchange: importFile }))),
     h('p', { class: 'credit' }, '開車、機車、步行的時間來自 OSRM 路線（開車每段另加 5 分鐘停車）；大眾運輸沒有免費路線服務，標「估算」的是用直線距離推算的。實際請以 Google 地圖為準。'));
 }
-function stopItem(pid, p, d, idx, total, arrive) {
+// 每天「從哪出發」和「幾點出發」
+function dayStartBox(day) {
+  const d = day.d, set = T.trip.dayStart[d] || 'auto';
+  const prev = d > 1 ? dayList(d - 1) : [], last = prev[prev.length - 1];
+  const autoLabel = d === 1 ? '自動（第 1 天沒有前一晚）' : last && last[1].cat === '住宿' ? `自動：前一晚的「${last[1].name}」` : '自動（前一天最後一站不是住宿）';
+  const lodgings = [...T.places.entries()].filter(([id, p]) => p.cat === '住宿' || id === set)
+    .sort((a, b) => (effDay(a[1]) || 99) - (effDay(b[1]) || 99) || a[1].order - b[1].order);
+  const setStart = v => { const m = { ...T.trip.dayStart }; if (v === 'auto') delete m[d]; else m[d] = v; writeTrip({ dayStart: m }); };
+  const setTime = v => {
+    if (!/^\d{2}:\d{2}$/.test(v)) return;
+    const m = { ...T.trip.dayTimes }; if (v === T.trip.startTime) delete m[d]; else m[d] = v; writeTrip({ dayTimes: m });
+  };
+  return h('div', { class: 'day-start' },
+    h('label', {}, h('span', {}, '從'),
+      h('select', { id: 'start-' + d, 'aria-label': `第 ${d} 天從哪裡出發`, onchange: e => setStart(e.target.value) },
+        h('option', { value: 'auto', selected: set === 'auto' }, autoLabel),
+        h('option', { value: 'none', selected: set === 'none' }, '不從住宿出發（從第一站開始）'),
+        lodgings.length ? h('optgroup', { label: '指定住宿' }, lodgings.map(([id, p]) => h('option', { value: id, selected: set === id }, `${p.name}${effDay(p) ? `（第 ${effDay(p)} 天）` : ''}`))) : null),
+      h('span', {}, '出發')),
+    h('label', {}, h('span', {}, '出發時間'),
+      h('input', { id: 'dtime-' + d, type: 'time', value: dayStartTime(d), 'aria-label': `第 ${d} 天出發時間`, onchange: e => setTime(e.target.value) }),
+      T.trip.dayTimes[d] ? h('button', { type: 'button', class: 'linkish', onclick: () => setTime(T.trip.startTime) }, '用預設') : null));
+}
+// 兩站之間的交通：可以手動改分鐘數；大眾運輸有「看班次」
+function setLegMin(pid, v) {
+  const m = {};
+  for (const [k, x] of Object.entries(T.trip.legMin)) if (T.places.has(k)) m[k] = x; // 順便清掉已刪除地點的設定
+  const n = Math.round(+v);
+  if (n > 0 && n <= 1440) m[pid] = n; else delete m[pid];
+  T.legEdit = null; writeTrip({ legMin: m });
+}
+function legRow(day, it) {
+  const L = it.leg, id = it.id;
+  const label = L.walkOnly ? `步行 ${fmtDur(L.min)}・${fmtKm(L.km)}` : `${MODES[day.mode]} ${fmtDur(L.min)}・${fmtKm(L.km)}`;
+  if (T.legEdit === id) {
+    const inp = h('input', { id: 'leg-' + id, class: 'inp', type: 'number', min: 1, max: 1440, step: 1, value: String(L.min), 'aria-label': '這段要幾分鐘',
+      onkeydown: e => { if (e.key === 'Enter') { e.preventDefault(); setLegMin(id, inp.value); } else if (e.key === 'Escape') { T.legEdit = null; renderAll(); } } });
+    return h('li', { class: 'leg editing' }, h('span', {}, '這段實際要'), inp, h('span', {}, '分鐘'),
+      h('button', { type: 'button', class: 'btn small primary', onclick: () => setLegMin(id, inp.value) }, '存'),
+      L.own ? h('button', { type: 'button', class: 'btn small', onclick: () => setLegMin(id, 0) }, `改回自動（${fmtDur(L.auto)}）`) : null,
+      h('button', { type: 'button', class: 'btn small ghost', onclick: () => { T.legEdit = null; renderAll(); } }, '取消'));
+  }
+  return h('li', { class: 'leg' + (L.est && !L.own ? ' est' : '') },
+    h('span', {}, label),
+    L.own ? h('i', { class: 'own' }, '自訂') : L.est ? h('i', {}, '估算') : null,
+    L.parts && !L.own ? h('small', {}, `含走路 ${L.parts.walk}・等車 ${L.parts.wait} 分`) : null,
+    day.mode === 'transit' && L.from ? h('a', { class: 'leg-a', href: legUrl(L.from, it.p, 'transit'), target: '_blank', rel: 'noopener' }, '看班次 ↗') : null,
+    h('button', { type: 'button', class: 'leg-edit', title: '改這段的交通時間', 'aria-label': '改這段的交通時間',
+      onclick: () => { T.legEdit = id; renderAll(); setTimeout(() => { const i = document.getElementById('leg-' + id); if (i) { i.focus(); i.select(); } }, 0); } }, '✎'));
+}
+function stopItem(pid, p, d, idx, total, arrive, noMove) {
   const open = T.expanded === pid;
+  const votes = T.votes.get(pid) || [], nc = commentsOf(pid).length;
   const li = h('li', { class: 'stop' + (T.selPlace === pid ? ' sel' : ''), id: 'stop-' + pid, style: `--dc:${dayColor(d)}`, 'data-drop-pid': pid });
   li.append(h('div', { class: 'stop-row' },
     grip(pid, p.name),
     h('span', { class: 'num', html: ICONS[p.cat] || ICONS['自訂'], title: p.cat }),
     h('span', { class: 'time' }, arrive != null ? fmtT(arrive) : `#${idx}`),
     h('button', { type: 'button', class: 'stop-name', 'aria-expanded': String(open), onclick: () => { T.expanded = open ? null : pid; selectPlace(pid); } },
-      h('b', {}, p.name), h('span', {}, [p.cat, d ? `停留 ${fmtDur(p.stay)}` : null, p.note ? '有備註' : null].filter(Boolean).join('・'))),
+      h('b', {}, p.name), h('span', {}, [p.cat, d ? `停留 ${fmtDur(p.stay)}` : null, p.note ? '有備註' : null, votes.length ? `👍 ${votes.length}` : null, nc ? `💬 ${nc}` : null].filter(Boolean).join('・'))),
     h('span', { class: 'stop-tools' },
-      h('button', { type: 'button', class: 'icon-btn', 'aria-label': '往前移', disabled: idx === 1, onclick: () => reorder(pid, -1) }, '▲'),
-      h('button', { type: 'button', class: 'icon-btn', 'aria-label': '往後移', disabled: idx === total, onclick: () => reorder(pid, 1) }, '▼'))));
+      h('button', { type: 'button', class: 'icon-btn vote' + (votes.includes(me.uid) ? ' on' : ''), 'aria-pressed': String(votes.includes(me.uid)),
+        title: votes.length ? '想去：' + votes.map(nameOf).join('、') : '按「想去」', 'aria-label': `想去（${votes.length} 票）`, onclick: () => toggleVote(pid) }, '👍'),
+      noMove ? null : h('button', { type: 'button', class: 'icon-btn', 'aria-label': '往前移', disabled: idx === 1, onclick: () => reorder(pid, -1) }, '▲'),
+      noMove ? null : h('button', { type: 'button', class: 'icon-btn', 'aria-label': '往後移', disabled: idx === total, onclick: () => reorder(pid, 1) }, '▼'))));
   if (open) {
     li.append(h('div', { class: 'stop-edit' },
       h('label', { class: 'field' }, h('span', {}, '排到'),
@@ -922,7 +1059,8 @@ function stopItem(pid, p, d, idx, total, arrive) {
         T.confirmDel === pid
           ? h('button', { type: 'button', class: 'btn small danger solid', onclick: () => { T.confirmDel = null; deletePlace(pid); toast(`已刪除「${p.name}」`); } }, '確定刪除')
           : h('button', { type: 'button', class: 'btn small ghost danger', onclick: () => { T.confirmDel = pid; renderAll(); } }, '刪除')),
-      h('div', { class: 'byline' }, `${p.by ? `由 ${nameOf(p.by)} 加入・` : ''}地圖上的圖釘可以直接拖曳調整位置`)));
+      h('div', { class: 'byline' }, `${p.by ? `由 ${nameOf(p.by)} 加入・` : ''}地圖上的圖釘可以直接拖曳調整位置`),
+      voteLine(pid), commentBox(pid)));
   }
   return li;
 }
@@ -997,7 +1135,7 @@ function renderBanner() {
 
 /* ---------- tabs & view ---------- */
 function renderTabs() {
-  for (const k of ['plan', 'find', 'split']) {
+  for (const k of ['plan', 'find', 'split', 'todo']) {
     const b = $('#tab-' + k), p = $('#' + k + 'Pane'); if (!b || !p) continue;
     b.setAttribute('aria-selected', String(T.tab === k)); p.hidden = T.tab !== k;
   }
@@ -1326,19 +1464,27 @@ function renderSplit() {
   const sum = h('section', { class: 'split-sum' },
     h('div', { class: 'split-total' }, h('span', {}, '總花費'), h('b', {}, fmtNT(bal.total)),
       h('small', {}, `${spends.length} 筆・${bal.rows.length} 人${bal.rows.length ? `・平均 ${fmtNT(bal.total / Math.max(1, T.trip.members.length + guestIds().length))}` : ''}`)),
-    h('button', { class: 'btn primary', type: 'button', onclick: () => openExpense(null) }, '＋ 記一筆'));
+    h('button', { class: 'btn primary', type: 'button', onclick: () => openExpense(null) }, '＋ 記一筆'),
+    budgetBar(budgetStatus(bal.total, T.trip.budget.total), '整趟預算'));
   pane.append(sum);
   if (bal.missing.length) pane.append(h('div', { class: 'note warn' }, `${bal.missing.join('、')} 還沒設定匯率，這些支出暫時沒算進去。到下方「匯率」設定。`));
   if (T.expForm) pane.append(expenseForm());
 
   if (bal.rows.length) {
     pane.append(h('h2', { class: 'section-h' }, '每個人'));
+    const spentBy = personSpend(spends.map(([, e]) => e), T.trip.rates), pb = T.trip.budget.people || {};
     pane.append(h('ul', { class: 'bal' }, bal.rows.map(r => {
-      const m = T.members.get(r.uid) || {}, net = Math.round(r.net);
-      return h('li', {},
+      const m = T.members.get(r.uid) || {}, net = Math.round(r.net), open = T.personOpen === r.uid;
+      const st = budgetStatus(spentBy.get(r.uid) || 0, pb[r.uid]);
+      return [h('li', {},
         avatar(m.photo, realName(r.uid)),
-        h('span', { class: 'bal-name' }, h('b', {}, shortName(r.uid), isGuest(r.uid) ? h('span', { class: 'tag' }, '未登入') : null), h('small', {}, `實付 ${fmtNT(r.paid)}・應付 ${fmtNT(r.owed)}`)),
-        h('span', { class: 'bal-net ' + (net > 0 ? 'pos' : net < 0 ? 'neg' : '') }, net > 0 ? `應收 ${fmtNT(net)}` : net < 0 ? `應付 ${fmtNT(-net)}` : '結清'));
+        h('button', { type: 'button', class: 'bal-name', 'aria-expanded': String(open), title: '看這個人的明細',
+          onclick: () => { T.personOpen = open ? null : r.uid; renderAll(true); } },
+          h('b', {}, shortName(r.uid), isGuest(r.uid) ? h('span', { class: 'tag' }, '未登入') : null, h('span', { class: 'caret' }, open ? '▴' : '▾')),
+          h('small', {}, `實付 ${fmtNT(r.paid)}・應付 ${fmtNT(r.owed)}`),
+          st ? h('small', { class: 'pbudget' + (st.over ? ' over' : '') }, `花費 ${fmtNT(st.spent)} / 預算 ${fmtNT(st.budget)}${st.over ? `・超過 ${fmtNT(-st.left)}` : ''}`) : null),
+        h('span', { class: 'bal-net ' + (net > 0 ? 'pos' : net < 0 ? 'neg' : '') }, net > 0 ? `應收 ${fmtNT(net)}` : net < 0 ? `應付 ${fmtNT(-net)}` : '結清')),
+        open ? h('li', { class: 'pdetail' }, personDetail(r.uid)) : null];
     })));
   }
 
@@ -1358,17 +1504,25 @@ function renderSplit() {
     })));
     pane.append(h('p', { class: 'credit' }, `用最少的轉帳次數結清（${plan.length} 筆），金額四捨五入到元。按「標記已還」會記成一筆還款。`));
   }
-  if (spends.length) pane.append(h('div', { class: 'backup' }, h('button', { class: 'btn small', type: 'button', onclick: () => copyToClipboard(settleText(bal, plan), '已複製結算結果，可以貼到 LINE') }, '複製結算結果')));
+  if (spends.length) pane.append(h('div', { class: 'backup' },
+    h('button', { class: 'btn small', type: 'button', onclick: () => copyToClipboard(settleText(bal, plan), '已複製結算結果，可以貼到 LINE') }, '複製結算結果'),
+    h('button', { class: 'btn small', type: 'button', onclick: downloadCSV }, '下載表格 .csv')));
 
   // 分類統計
   if (spends.length) {
     const byCat = new Map(EXP_CATS.map(c => [c, 0]));
     for (const [, e] of spends) { const v = expTWD(e); if (v != null) byCat.set(e.cat, byCat.get(e.cat) + v); }
-    const max = Math.max(...byCat.values(), 1);
+    const cb = T.trip.budget.cats || {};
+    const max = Math.max(...byCat.values(), ...Object.values(cb), 1);
     pane.append(h('h2', { class: 'section-h' }, '花在哪裡'));
-    pane.append(h('ul', { class: 'catbars' }, [...byCat.entries()].filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]).map(([c, v]) =>
-      h('li', {}, h('span', { class: 'cat-l' }, c), h('span', { class: 'bar' }, h('i', { style: `width:${(v / max * 100).toFixed(1)}%;background:${catColor(c)}` })),
-        h('span', { class: 'cat-v' }, `${fmtNT(v)}・${Math.round(v / bal.total * 100)}%`)))));
+    pane.append(h('ul', { class: 'catbars' }, [...byCat.entries()].filter(([c, v]) => v > 0 || cb[c]).sort((a, b) => b[1] - a[1]).map(([c, v]) => {
+      const st = budgetStatus(v, cb[c]);
+      return h('li', { class: st && st.over ? 'over' : '' }, h('span', { class: 'cat-l' }, c),
+        h('span', { class: 'bar' }, h('i', { style: `width:${(v / max * 100).toFixed(1)}%;background:${catColor(c)}` }),
+          st ? h('b', { class: 'bmark', style: `left:${(st.budget / max * 100).toFixed(1)}%`, title: `預算 ${fmtNT(st.budget)}` }) : null),
+        h('span', { class: 'cat-v' }, `${fmtNT(v)}・${bal.total ? Math.round(v / bal.total * 100) : 0}%`,
+          st ? h('small', {}, st.over ? `超過預算 ${fmtNT(-st.left)}` : `預算剩 ${fmtNT(st.left)}`) : null));
+    })));
     // 怎麼付的
     const byM = new Map();
     for (const [, e] of spends) { const v = expTWD(e); if (v != null) byM.set(e.method, (byM.get(e.method) || 0) + v); }
@@ -1422,7 +1576,163 @@ function renderSplit() {
     })));
   }
 
-  pane.append(peopleBox(), methodsBox(), ratesBox(), recentBox());
+  pane.append(budgetBox(), peopleBox(), methodsBox(), ratesBox(), recentBox());
+}
+
+/* ---------- 預算 ---------- */
+function budgetBar(st, label) {
+  if (!st) return null;
+  return h('div', { class: 'budget' + (st.over ? ' over' : '') },
+    h('div', { class: 'budget-l' }, h('span', {}, `${label} ${fmtNT(st.budget)}`),
+      h('b', {}, st.over ? `超過 ${fmtNT(-st.left)}` : `還剩 ${fmtNT(st.left)}`)),
+    h('span', { class: 'bar', role: 'progressbar', 'aria-label': label, 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': Math.round(st.pct * 100) },
+      h('i', { style: `width:${Math.min(100, st.pct * 100).toFixed(1)}%` })));
+}
+const dayBudget = d => d ? budgetStatus(daySpend(d), T.trip.budget.perDay) : null;
+function setBudget(path, val) {
+  const b = JSON.parse(JSON.stringify(T.trip.budget));
+  const v = Math.round(+val);
+  const [k, sub] = path;
+  if (sub == null) { if (v > 0) b[k] = v; else delete b[k]; }
+  else {
+    const m = b[k] || {};
+    if (v > 0) m[sub] = v; else delete m[sub];
+    if (Object.keys(m).length) b[k] = m; else delete b[k];
+  }
+  writeTrip({ budget: b });
+}
+function budgetBox() {
+  const B = T.trip.budget;
+  const inp = (id, label, path, cur) => h('label', { class: 'bud' }, h('span', {}, label),
+    h('input', { id, class: 'inp', type: 'number', min: 0, step: 100, inputmode: 'numeric', placeholder: '不設定', value: cur ? String(cur) : '',
+      'aria-label': label + ' 預算（台幣）', onchange: e => setBudget(path, e.target.value) }));
+  const people = [...T.trip.members, ...guestIds()].sort((a, b) => personRank(a) - personRank(b));
+  return h('section', { class: 'budgets' },
+    h('h2', { class: 'section-h' }, '預算'),
+    h('p', { class: 'credit' }, '都用新台幣，沒填的就不顯示。個人預算是跟「他分攤到的花費」比，不算還款。'),
+    h('div', { class: 'bud-grid' }, inp('bud-total', '整趟', ['total'], B.total), inp('bud-day', '每天', ['perDay'], B.perDay)),
+    h('h3', { class: 'bud-h' }, '每個人'),
+    h('div', { class: 'bud-grid' }, people.map(u => inp('bud-p-' + u, shortName(u), ['people', u], (B.people || {})[u]))),
+    h('h3', { class: 'bud-h' }, '每個分類'),
+    h('div', { class: 'bud-grid' }, EXP_CATS.map(c => inp('bud-c-' + c, c, ['cats', c], (B.cats || {})[c]))));
+}
+
+/* ---------- 每個人的明細 ---------- */
+function personDetail(uid) {
+  const rates = T.trip.rates;
+  const all = [...T.expenses.entries()].sort((a, b) => (a[1].day || 99) - (b[1].day || 99) || a[1].createdAt - b[1].createdAt);
+  const paid = all.filter(([, e]) => e.kind === 'expense' && e.payer === uid);
+  const shared = all.filter(([, e]) => e.kind === 'expense' && uid in e.parts).map(([eid, e]) => {
+    const sh = expenseShares(e, rates); return [eid, e, sh ? sh.get(uid) : null];
+  });
+  const trans = all.filter(([, e]) => e.kind === 'transfer' && (e.payer === uid || uid in e.parts));
+  const sum = arr => arr.reduce((s, v) => s + (v || 0), 0);
+  const dayTag = e => e.day && e.day <= T.trip.days ? `D${e.day}` : '';
+  const row = (eid, e, right, sub) => h('li', {},
+    h('button', { type: 'button', class: 'pd-name', onclick: () => openExpense(eid) }, h('span', { class: 'pd-day' }, dayTag(e)), e.title || e.cat, sub ? h('small', {}, sub) : null),
+    h('span', { class: 'pd-v' }, right));
+  return h('div', { class: 'pd' },
+    h('h4', {}, `${shortName(uid)}付的（${paid.length} 筆，共 ${fmtNT(sum(paid.map(([, e]) => expTWD(e))))}）`),
+    paid.length ? h('ul', {}, paid.map(([eid, e]) => row(eid, e, fmtOrig(e), `${Object.keys(e.parts).length} 人分`))) : h('p', { class: 'muted' }, '沒有'),
+    h('h4', {}, `${shortName(uid)}分到的（${shared.length} 筆，共 ${fmtNT(sum(shared.map(x => x[2])))}）`),
+    shared.length ? h('ul', {}, shared.map(([eid, e, v]) => row(eid, e, v == null ? '缺匯率' : fmtNT(v), `${shortName(e.payer)} 付 ${fmtOrig(e)}`))) : h('p', { class: 'muted' }, '沒有'),
+    trans.length ? [h('h4', {}, '還款'), h('ul', {}, trans.map(([eid, e]) => {
+      const to = Object.keys(e.parts)[0];
+      return h('li', {}, h('span', { class: 'pd-name' }, `${shortName(e.payer)} → ${shortName(to)}`, h('small', {}, methodLabel(e.method))), h('span', { class: 'pd-v' }, fmtOrig(e)));
+    }))] : null);
+}
+
+/* ---------- 匯出表格 ---------- */
+function saveFile(name, text, type) {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const a = h('a', { href: url, download: name }); document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+const fileBase = () => T.trip.title.replace(/[\\/:*?"<>|]/g, '').trim() || '行程';
+function csvRows() {
+  const ppl = splitPeople().sort((a, b) => personRank(a) - personRank(b));
+  const head = ['類型', '第幾天', '日期', '項目', '類別', '金額', '幣別', '匯率', '台幣', '付款人', '分法', '支付方式', '景點', '備註', '憑證張數', '建立者', '最後修改',
+    ...ppl.map(u => `${realName(u)} 分攤（台幣）`)];
+  const rows = [...T.expenses.values()].sort((a, b) => (a.day || 99) - (b.day || 99) || a.createdAt - b.createdAt).map(e => {
+    const r = rateOf(e.currency, T.trip.rates), twd = expTWD(e), sh = e.kind === 'expense' ? expenseShares(e, T.trip.rates) : null;
+    const day = e.day && e.day <= T.trip.days ? e.day : 0, place = e.placeId && T.places.get(e.placeId);
+    return [e.kind === 'transfer' ? '還款' : '支出', day || '不分天', day ? dayDate(day) : '', e.kind === 'transfer' ? `${realName(e.payer)} → ${realName(Object.keys(e.parts)[0])}` : e.title,
+      e.cat, e.amount, e.currency, r ?? '', twd == null ? '' : Math.round(twd * 100) / 100, realName(e.payer), e.kind === 'transfer' ? '' : SPLIT_MODES[e.splitMode],
+      e.method, place ? place.name : '', e.note, e.receipts.length, e.by ? realName(e.by) : '', e.updatedAt > 1e12 ? `${realName(e.updatedBy)} ${fmtWhen(e.updatedAt)}` : '',
+      ...ppl.map(u => sh && sh.has(u) ? Math.round(sh.get(u) * 100) / 100 : '')];
+  });
+  return [head, ...rows];
+}
+function downloadCSV() { saveFile(`${fileBase()}-分帳.csv`, toCSV(csvRows()), 'text/csv;charset=utf-8'); }
+
+/* ---------- 自動匯率（ExchangeRate-API 免金鑰版，每天更新一次；條款要求標示來源） ---------- */
+let fxCache = null;
+async function getFx() {
+  if (fxCache && Date.now() - fxCache.at < 3600000) return fxCache;
+  const r = await fetch('https://open.er-api.com/v6/latest/TWD');
+  if (!r.ok) throw new Error(r.status === 429 ? '匯率服務暫時限流，20 分鐘後再試' : '抓不到匯率（' + r.status + '）');
+  const d = await r.json();
+  if (d.result !== 'success' || !d.rates) throw new Error('匯率服務回傳錯誤');
+  fxCache = { at: Date.now(), rates: d.rates, updated: d.time_last_update_unix ? d.time_last_update_unix * 1000 : Date.now() };
+  return fxCache;
+}
+async function fetchFxPreview() {
+  const codes = Object.keys(T.trip.rates);
+  if (!codes.length) { toast('先在下面新增幣別（可以只填代碼，匯率會自動抓）'); return; }
+  T.fxBusy = true; renderAll(true);
+  try {
+    const fx = await getFx(); if (!T) return;
+    T.fxPreview = { updated: fx.updated, list: codes.map(c => ({ code: c, cur: T.trip.rates[c], next: twdPer(fx.rates[c]) })) };
+  } catch (err) { if (T) toast(err.message || '抓不到匯率'); }
+  if (T) { T.fxBusy = false; renderAll(true); }
+}
+function applyFxPreview() {
+  const p = T.fxPreview; if (!p) return;
+  const rates = { ...T.trip.rates }; let n = 0;
+  for (const x of p.list) if (x.next != null) { rates[x.code] = x.next; n++; }
+  T.fxPreview = null; writeTrip({ rates }); toast(`已更新 ${n} 種幣別的匯率`);
+}
+
+/* ---------- 收據辨識（在瀏覽器裡跑 Tesseract.js） ---------- */
+function dayOfDate(iso) {
+  if (!iso || !T.trip.startDate) return 0;
+  const d = Math.round((new Date(iso + 'T00:00:00') - new Date(T.trip.startDate + 'T00:00:00')) / 86400000) + 1;
+  return d >= 1 && d <= T.trip.days ? d : 0;
+}
+async function runOCR(f) {
+  const r = [...f.receipts].reverse().find(x => x.data || T.receiptCache.get(x.id));
+  if (!r) { toast('照片還在載入，請稍等一下'); return; }
+  f.ocr = { busy: true, msg: '準備中…' }; renderAll(true);
+  const setMsg = (p, msg) => { if (f.ocr) f.ocr.msg = `${msg} ${Math.round(p * 100)}%`; const el = document.getElementById('ocr-msg'); if (el) el.textContent = f.ocr.msg; };
+  try {
+    const mod = await import('./ocr.js?v=20261202e');
+    const res = await mod.recognizeReceipt(r.data || T.receiptCache.get(r.id), setMsg);
+    if (!T || T.expForm !== f) return;
+    res.day = dayOfDate(res.date);
+    const filled = [];
+    if (!(+f.amount > 0) && res.total) { f.amount = String(res.total); filled.push('金額'); }
+    if (!f.day && res.day) { f.day = res.day; filled.push('第幾天'); }
+    f.ocr = { res, filled };
+  } catch (err) {
+    if (!T || T.expForm !== f) return;
+    f.ocr = { error: err && err.message || '辨識失敗' };
+  }
+  renderAll(true);
+}
+function ocrBox(f, rerender) {
+  const o = f.ocr;
+  if (!o) return null;
+  if (o.busy) return h('div', { class: 'note ocr' }, h('span', { id: 'ocr-msg' }, o.msg));
+  if (o.error) return h('div', { class: 'note warn ocr' }, `辨識失敗：${o.error}`);
+  const r = o.res;
+  return h('div', { class: 'note ocr' },
+    h('div', {}, o.filled.length ? `已自動填入：${o.filled.join('、')}（請確認）` : r.total ? '金額欄已經有填，沒有覆蓋。' : '沒找到總金額，可以從下面選一個：'),
+    r.cands.length ? h('div', { class: 'ocr-chips' }, h('span', {}, '辨識到的金額：'), r.cands.map(v =>
+      h('button', { type: 'button', class: 'chip small', 'aria-pressed': String(+f.amount === v), onclick: () => { f.amount = String(v); rerender(); } }, v.toLocaleString('zh-TW')))) : h('div', {}, '照片上沒有辨識到金額。'),
+    r.date ? h('div', { class: 'ocr-chips' }, h('span', {}, `收據日期 ${r.date.replace(/-/g, '/')}`),
+      r.day ? h('button', { type: 'button', class: 'chip small', 'aria-pressed': String(f.day === r.day), onclick: () => { f.day = r.day; rerender(); } }, `設為第 ${r.day} 天`) : h('small', {}, '（不在行程日期內）')) : null,
+    r.text ? h('details', {}, h('summary', {}, '看辨識出的文字'), h('pre', {}, r.text.slice(0, 2000))) : null,
+    h('button', { type: 'button', class: 'btn small ghost', onclick: () => { f.ocr = null; rerender(); } }, '關閉'));
 }
 
 /* ---------- 旅伴（登入成員＋未登入旅伴） ---------- */
@@ -1630,7 +1940,10 @@ function expenseForm() {
         f.busy === true ? '照片壓縮中…' : '📷 加憑證',
         h('input', { id: 'exp-files', type: 'file', accept: 'image/*', multiple: true, hidden: true, disabled: !!f.busy,
           onchange: e => { const files = e.target.files; if (files && files.length) addReceiptFiles(f, files); e.target.value = ''; } })) : null,
-      f.removed.length || f.receipts.some(r => r.isNew) ? h('small', { class: 'muted' }, '照片的新增、移除要按「儲存」後才生效') : null),
+      f.receipts.length ? h('button', { type: 'button', class: 'btn small', disabled: !!(f.ocr && f.ocr.busy) || !!f.busy, onclick: () => runOCR(f) },
+        f.ocr && f.ocr.busy ? '辨識中…' : '🔍 辨識金額') : null,
+      f.removed.length || f.receipts.some(r => r.isNew) ? h('small', { class: 'muted' }, '照片的新增、移除要按「儲存」後才生效') : null,
+      ocrBox(f, rerender)),
     h('div', { class: 'acts' },
       h('button', { class: 'btn primary', type: 'submit', disabled: !!f.busy }, f.busy === 'upload' ? '上傳中…' : editing ? '儲存' : '記下來'),
       h('button', { class: 'btn', type: 'button', onclick: () => { T.expForm = null; T.confirmExp = null; rerender(); } }, '取消'),
@@ -1649,18 +1962,31 @@ function ratesBox() {
   const rates = T.trip.rates;
   const used = new Set([...T.expenses.values()].map(e => e.currency));
   const codeIn = h('input', { id: 'rate-code', class: 'inp', maxlength: 3, placeholder: 'JPY', list: 'curHints', 'aria-label': '幣別代碼', autocomplete: 'off' });
-  const valIn = h('input', { id: 'rate-val', class: 'inp', type: 'number', min: 0, step: 'any', placeholder: '0.21', 'aria-label': '匯率' });
-  const add = e => {
+  const valIn = h('input', { id: 'rate-val', class: 'inp', type: 'number', min: 0, step: 'any', placeholder: '自動', 'aria-label': '匯率（留空會自動抓）' });
+  const add = async e => {
     e.preventDefault();
-    const code = codeIn.value.trim().toUpperCase(), v = +valIn.value;
+    const code = codeIn.value.trim().toUpperCase();
+    let v = +valIn.value;
     if (!/^[A-Z]{3}$/.test(code) || code === 'TWD') { toast('幣別請填 3 個英文字母，例如 JPY'); return; }
+    if (!valIn.value.trim()) {
+      // 沒填匯率：自動抓今天的
+      try { const fx = await getFx(); v = twdPer(fx.rates[code]); } catch (err) { toast((err.message || '抓不到匯率') + '，請自己填'); return; }
+      if (!T) return;
+      if (v == null) { toast(`查不到 ${code} 的匯率，請確認代碼或自己填`); return; }
+    }
     if (!(v > 0)) { toast('請填寫匯率，例如 1 日圓 ＝ 0.21 台幣'); return; }
     if (Object.keys(rates).length >= 20 && !(code in rates)) { toast('最多 20 種幣別'); return; }
     writeTrip({ rates: { ...rates, [code]: v } }); toast(`已設定 1 ${code} ＝ ${v} 台幣`);
   };
   return h('section', { class: 'rates' },
     h('h2', { class: 'section-h' }, '匯率'),
-    h('p', { class: 'credit' }, '每筆支出可以用不同幣別記，結算時依這裡的匯率換成新台幣。匯率要自己填，不會自動更新。'),
+    h('p', { class: 'credit' }, '每筆支出可以用不同幣別記，結算時依這裡的匯率換成新台幣。可以自己填，或按「抓今天的匯率」；新增幣別時匯率留空也會自動抓。存下來後不會自己變動。'),
+    h('div', { class: 'backup' }, h('button', { class: 'btn small', type: 'button', disabled: T.fxBusy, onclick: fetchFxPreview }, T.fxBusy ? '抓取中…' : '抓今天的匯率')),
+    T.fxPreview ? h('div', { class: 'note fx' },
+      h('div', {}, `今天的匯率（${fmtWhen(T.fxPreview.updated)} 更新）：`),
+      h('ul', {}, T.fxPreview.list.map(x => h('li', {}, h('b', {}, x.code), ` 1 ${x.code} ＝ ${x.cur} → `, x.next == null ? '查不到' : h('b', {}, String(x.next)), ' 台幣'))),
+      h('div', { class: 'acts' }, h('button', { class: 'btn small primary', type: 'button', onclick: applyFxPreview }, '全部套用'),
+        h('button', { class: 'btn small', type: 'button', onclick: () => { T.fxPreview = null; renderAll(true); } }, '不用了'))) : null,
     Object.keys(rates).length ? h('ul', {}, Object.entries(rates).sort().map(([c, v]) => h('li', {},
       h('b', {}, c), h('span', {}, '1 ' + c + ' ＝'),
       h('input', { id: 'rate-' + c, class: 'inp', type: 'number', min: 0, step: 'any', value: String(v), 'aria-label': c + ' 匯率',
@@ -1671,7 +1997,8 @@ function ratesBox() {
         const r = { ...rates }; delete r[c]; writeTrip({ rates: r });
       } }, '×')))) : null,
     h('form', { class: 'rate-add', onsubmit: add }, codeIn, h('span', {}, '1 單位 ＝'), valIn, h('span', {}, '台幣'), h('button', { class: 'btn small', type: 'submit' }, '新增')),
-    h('datalist', { id: 'curHints' }, CUR_HINTS.filter(c => !(c in rates)).map(c => h('option', { value: c }))));
+    h('datalist', { id: 'curHints' }, CUR_HINTS.filter(c => !(c in rates)).map(c => h('option', { value: c }))),
+    h('p', { class: 'credit' }, '自動匯率來源：', h('a', { href: 'https://www.exchangerate-api.com', target: '_blank', rel: 'noopener' }, 'Rates By Exchange Rate API')));
 }
 
 /* ---------- 行事曆 ---------- */
@@ -1682,11 +2009,11 @@ function calCell(d, dt) {
   return h('button', { type: 'button', class: 'cal-cell trip', style: `--dc:${dayColor(d)}`, 'data-drop-day': d, 'data-exp-day': d,
     'aria-label': `第 ${d} 天，${stops.length} 個景點，花費 ${fmtNT(spend)}，看這天的景點和支出明細`,
     onclick: () => openCalDay(d) },
-    h('span', { class: 'cal-date' }, dt ? h('b', {}, dt.getDate()) : null, h('span', { class: 'cal-d' }, h('span', { class: 'long' }, '第 '), d, h('span', { class: 'long' }, ' 天'))),
+    h('span', { class: 'cal-date' }, dt ? h('b', {}, dt.getDate()) : null, h('span', { class: 'cal-d' }, h('span', { class: 'long' }, '第 '), d, h('span', { class: 'long' }, ' 天')), wxBadge(d, true)),
     h('ul', {}, stops.slice(0, 5).map(it => h('li', {}, h('time', {}, fmtT(it.arrive)), ' ', it.p.name)),
       stops.length > 5 ? h('li', { class: 'more' }, `還有 ${stops.length - 5} 站`) : null,
       !stops.length ? h('li', { class: 'more' }, '還沒有安排') : null),
-    spend ? h('span', { class: 'cal-spend' }, fmtNT(spend)) : null);
+    spend || dayBudget(d) ? h('span', { class: 'cal-spend' + (dayBudget(d) && dayBudget(d).over ? ' over' : '') }, fmtNT(spend), dayBudget(d) ? h('span', { class: 'long' }, ' / ' + fmtNT(dayBudget(d).budget)) : null) : null);
 }
 function openCalDay(d) {
   T.calDay = d; renderAll(true);
@@ -1706,7 +2033,7 @@ const dayExps = d => [...T.expenses.entries()].filter(([, e]) => e.kind === 'exp
   .sort((a, b) => a[1].createdAt - b[1].createdAt);
 function calStopLi(d, it, i, day) {
   return h('li', { 'data-drop-pid': it.id },
-    it.leg ? h('div', { class: 'calday-leg' }, `↓ ${MODES[day.mode]} 約 ${fmtDur(it.leg.min)}（${fmtKm(it.leg.km)}）`) : null,
+    it.leg ? h('div', { class: 'calday-leg' }, `↓ ${it.leg.walkOnly ? '步行' : MODES[day.mode]} 約 ${fmtDur(it.leg.min)}（${fmtKm(it.leg.km)}）${it.leg.own ? '・自訂' : ''}`) : null,
     h('div', { class: 'calday-stop-wrap' },
       grip(it.id, it.p.name),
       h('button', { type: 'button', class: 'calday-stop', onclick: () => showDayOnMap(d, it.id) },
@@ -1725,13 +2052,15 @@ function dayBoxes(d) {
   const placesBox = h('section', { class: 'cal-month calday-box', style: `--dc:${dayColor(d)}`, 'data-drop-day': d },
     h('div', { class: 'calday-h' }, h('h3', {}, `景點（${stops.length}）`),
       h('button', { type: 'button', class: 'btn small', onclick: () => showDayOnMap(d) }, '在地圖上看這天')),
+    stops.length && day.start ? h('div', { class: 'calday-start' }, `🏨 ${fmtT(day.depart)} 從「${day.start.p.name}」出發`) : null,
     stops.length ? h('ol', { class: 'calday-stops' }, stops.map((it, i) => calStopLi(d, it, i, day))) : h('div', { class: 'note' }, '這天還沒有安排景點，可以把其他天的景點拖過來。'),
-    stops.length ? h('p', { class: 'muted calday-foot' }, `${fmtT(stops[0].arrive)} 出發 → ${fmtT(day.end)} 結束・交通約 ${fmtDur(day.travel)}`) : null);
+    stops.length ? h('p', { class: 'muted calday-foot' }, `${fmtT(day.depart)} 出發 → ${fmtT(day.end)} 結束・交通約 ${fmtDur(day.travel)}`) : null);
   const expBox = h('section', { class: 'cal-month calday-box', 'data-exp-day': d },
     h('div', { class: 'calday-h' }, h('h3', {}, `支出明細（${exps.length}）`),
       h('button', { type: 'button', class: 'btn small primary', onclick: () => addExpenseOnDay(d) }, '＋ 記一筆')),
     exps.length ? h('div', { class: 'calday-total' }, h('span', {}, '這天合計'), h('b', {}, fmtNT(total)),
       missing ? h('small', {}, `（${missing} 筆缺匯率沒算進去）`) : null) : null,
+    budgetBar(dayBudget(d), '這天預算'),
     byCat.length > 1 ? h('p', { class: 'muted calday-cats' }, byCat.map(([c, v]) => `${c} ${fmtNT(v)}`).join('・')) : null,
     exps.length ? h('ul', { class: 'exps' }, exps.map(([eid, e]) => expRow(eid, e)))
       : h('div', { class: 'note' }, '這天還沒有支出。'));
@@ -1744,6 +2073,7 @@ function renderCalDay(el, d) {
   el.append(h('div', { class: 'cal-head' },
     h('button', { id: 'calBack', type: 'button', class: 'btn small', onclick: () => { T.calDay = null; renderAll(true); } }, '← 回月曆'),
     h('h2', { class: 'calday-title', style: `--dc:${dayColor(d)}` }, h('span', { class: 'cal-d' }, `第 ${d} 天`), dayDate(d) ? ' ' + dayDate(d) : ''),
+    wxBadge(d, false),
     h('span', { class: 'spacer' }),
     h('span', { class: 'calday-nav' },
       h('button', { type: 'button', class: 'btn small ghost', disabled: d <= 1, 'aria-label': '前一天', onclick: () => openCalDay(d - 1) }, '‹ 前一天'),
@@ -1751,6 +2081,7 @@ function renderCalDay(el, d) {
       allBtn())));
   el.append(dayBoxes(d));
   el.append(h('p', { class: 'muted calday-foot' }, '點支出可以查看照片、修改或看修改紀錄；按住景點或支出左邊的 ⠿ 可以拖到其他天。'));
+  el.append(wxCredit(d));
 }
 // 全部日期：每一天的景點＋支出，一次列出
 function renderCalAll(el) {
@@ -1767,7 +2098,8 @@ function renderCalAll(el) {
       h('div', { class: 'calall-h' },
         h('button', { type: 'button', class: 'calday-title linkish', onclick: () => openCalDay(d), title: '只看這一天' },
           h('span', { class: 'cal-d' }, `第 ${d} 天`), dayDate(d) ? ' ' + dayDate(d) : ''),
-        h('span', { class: 'muted' }, `${day.items.length} 個景點・${fmtNT(sp)}`)),
+        wxBadge(d, false),
+        h('span', { class: 'muted' }, `${day.items.length} 個景點・${fmtNT(sp)}`, dayBudget(d) ? h('span', { class: dayBudget(d).over ? 'over-txt' : '' }, ` / 預算 ${fmtNT(dayBudget(d).budget)}${dayBudget(d).over ? '（超過）' : ''}`) : null)),
       dayBoxes(d)));
   }
   const und = dayExps(0), uns = T.sch.unsched;
@@ -1787,6 +2119,404 @@ function renderCalAll(el) {
           und.length ? h('div', { class: 'calday-total' }, h('span', {}, '合計'), h('b', {}, fmtNT(undated))) : null,
           und.length ? h('ul', { class: 'exps' }, und.map(([eid, e]) => expRow(eid, e))) : h('div', { class: 'note' }, '沒有不分天的支出，可以把支出拖到這裡。')))));
   }
+}
+
+/* ---------- 天氣（Open-Meteo 免費版：非商業用途、免金鑰、最多 16 天預報；授權 CC BY 4.0 要標示來源） ---------- */
+const wxCache = new Map(); // 座標（取到小數 1 位）→ { at, daily } 或 { at, error }
+const wxPending = new Set();
+function wmo(c) {
+  if (c === 0) return ['☀️', '晴'];
+  if (c <= 2) return ['🌤️', '晴時多雲'];
+  if (c === 3) return ['☁️', '陰'];
+  if (c === 45 || c === 48) return ['🌫️', '霧'];
+  if (c >= 51 && c <= 57) return ['🌦️', '毛毛雨'];
+  if (c >= 61 && c <= 67) return ['🌧️', '雨'];
+  if (c >= 71 && c <= 77) return ['🌨️', '雪'];
+  if (c >= 80 && c <= 82) return ['🌦️', '陣雨'];
+  if (c >= 85 && c <= 86) return ['🌨️', '陣雪'];
+  if (c >= 95) return ['⛈️', '雷雨'];
+  return ['🌡️', ''];
+}
+const isoOf = dt => `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+function dayIso(d) {
+  if (!T.trip.startDate) return '';
+  const dt = new Date(T.trip.startDate + 'T00:00:00'); if (isNaN(dt)) return '';
+  dt.setDate(dt.getDate() + d - 1); return isoOf(dt);
+}
+// 這天的天氣看哪裡：出發的住宿，沒有就看第一站
+function dayPoint(d) { const day = T.sch && T.sch.days[d - 1]; return day ? (day.start ? day.start.p : day.items[0] && day.items[0].p) : null; }
+function wxInRange(iso) {
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const diff = Math.round((new Date(iso + 'T00:00:00') - today) / 86400000);
+  return diff >= 0 && diff <= 15;
+}
+function dayWeather(d) {
+  const iso = dayIso(d), p = dayPoint(d);
+  if (!iso || !p || !wxInRange(iso)) return null;
+  const key = p.lat.toFixed(1) + ',' + p.lng.toFixed(1);
+  const c = wxCache.get(key);
+  const stale = !c || (c.error ? Date.now() - c.at > 600000 : Date.now() - c.at > 3600000);
+  if (stale && !wxPending.has(key)) fetchWeather(key);
+  if (!c || !c.daily) return null;
+  const i = c.daily.time.indexOf(iso);
+  if (i < 0) return null;
+  return { code: c.daily.weather_code[i], max: c.daily.temperature_2m_max[i], min: c.daily.temperature_2m_min[i], rain: c.daily.precipitation_probability_max[i] };
+}
+async function fetchWeather(key) {
+  wxPending.add(key);
+  const [lat, lng] = key.split(',');
+  try {
+    const r = await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lng}&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=Asia%2FTaipei&forecast_days=16`);
+    if (!r.ok) throw new Error('weather ' + r.status);
+    const j = await r.json();
+    if (!j.daily || !Array.isArray(j.daily.time)) throw new Error('weather data');
+    wxCache.set(key, { at: Date.now(), daily: j.daily });
+  } catch (_) { wxCache.set(key, { at: Date.now(), error: true }); }
+  wxPending.delete(key);
+  if (T && T.view === 'cal') renderAll(true);
+}
+function wxBadge(d, compact) {
+  const w = dayWeather(d);
+  if (!w) return null;
+  const [ic, txt] = wmo(w.code);
+  const tip = `${txt} ${Math.round(w.min)}–${Math.round(w.max)}°C${w.rain != null ? `・降雨機率 ${w.rain}%` : ''}`;
+  return compact
+    ? h('span', { class: 'wx', title: tip, 'aria-label': '天氣：' + tip }, ic, h('span', { class: 'wx-t' }, `${Math.round(w.max)}°`))
+    : h('span', { class: 'wx wide', title: tip }, ic, ' ', tip);
+}
+function wxCredit(d) {
+  if (!T.trip.startDate) return null;
+  const iso = d ? dayIso(d) : '';
+  return h('p', { class: 'credit wx-credit' },
+    d && iso && !wxInRange(iso) ? '天氣預報要在出發前 16 天內才看得到。' : null,
+    '天氣資料：', h('a', { href: 'https://open-meteo.com/', target: '_blank', rel: 'noopener' }, 'Open-Meteo.com'), '（CC BY 4.0）');
+}
+
+/* ---------- 匯出到行事曆（.ics） ---------- */
+function exportICS() {
+  if (!T.trip.startDate) { toast('先設定出發日，才知道每天是哪一天'); return; }
+  const events = [];
+  for (const day of T.sch.days) {
+    const iso = dayIso(day.d);
+    day.items.forEach((it, i) => {
+      const next = day.items[i + 1];
+      const desc = [`第 ${day.d} 天・第 ${i + 1} 站・${it.p.cat}`,
+        it.leg ? `交通：${it.leg.walkOnly ? '步行' : MODES[day.mode]} 約 ${fmtDur(it.leg.min)}` : day.start ? '' : '',
+        next && next.leg ? `下一站：${next.p.name}（約 ${fmtDur(next.leg.min)}）` : '',
+        it.p.address ? '地址：' + it.p.address : '', it.p.note ? '備註：' + it.p.note : ''].filter(Boolean).join('\n');
+      events.push({
+        uid: `${it.id}-d${day.d}@${T.id}.huandao-trip`,
+        start: taipeiTime(iso, it.arrive), end: taipeiTime(iso, it.arrive + Math.max(15, it.p.stay)),
+        summary: it.p.name, location: it.p.address || `${it.p.lat.toFixed(5)},${it.p.lng.toFixed(5)}`,
+        description: desc, lat: it.p.lat, lng: it.p.lng,
+        url: `https://www.google.com/maps/search/?api=1&query=${it.p.lat.toFixed(6)},${it.p.lng.toFixed(6)}`
+      });
+    });
+  }
+  if (!events.length) { toast('還沒有排進任何一天的景點'); return; }
+  saveFile(`${fileBase()}.ics`, buildICS(T.trip.title, events), 'text/calendar;charset=utf-8');
+  toast(`已下載 ${events.length} 個行程，用手機或 Google 日曆打開就能加入`);
+}
+
+/* ---------- 列印版 ---------- */
+function printTrip(withCost) {
+  const old = document.getElementById('printArea'); if (old) old.remove();
+  const n = T.trip.days;
+  const expOfDay = d => dayExps(d);
+  const area = h('div', { id: 'printArea' },
+    h('h1', {}, T.trip.title),
+    h('p', { class: 'pr-sub' }, [T.trip.startDate ? `${dayDate(1)} 出發` : '', `${n} 天`, `${T.places.size} 個地點`, withCost ? `總花費 ${fmtNT([...Array(n + 1)].reduce((s, _, i) => s + daySpend(i), 0))}` : ''].filter(Boolean).join('・')),
+    T.sch.days.map(day => {
+      const d = day.d, rows = [];
+      if (day.start && day.items.length) rows.push(h('tr', { class: 'pr-start' }, h('td', {}, fmtT(day.depart)), h('td', { colspan: 3 }, `從「${day.start.p.name}」出發`)));
+      day.items.forEach((it, i) => {
+        if (it.leg) rows.push(h('tr', { class: 'pr-leg' }, h('td', {}), h('td', { colspan: 3 }, `↓ ${it.leg.walkOnly ? '步行' : MODES[day.mode]} 約 ${fmtDur(it.leg.min)}（${fmtKm(it.leg.km)}）${it.leg.own ? '・自訂' : it.leg.est ? '・估算' : ''}`)));
+        rows.push(h('tr', {}, h('td', { class: 'pr-t' }, fmtT(it.arrive)),
+          h('td', {}, h('b', {}, `${i + 1}. ${it.p.name}`), it.p.address ? h('div', { class: 'pr-addr' }, it.p.address) : null),
+          h('td', { class: 'pr-stay' }, it.p.stay ? fmtDur(it.p.stay) : ''),
+          h('td', { class: 'pr-note' }, it.p.note)));
+      });
+      const exps = withCost ? expOfDay(d) : [];
+      return h('section', { class: 'pr-day' },
+        h('h2', {}, `第 ${d} 天`, dayDate(d) ? ' ' + dayDate(d) : '', h('small', {}, `${MODES[day.mode]}・${fmtT(day.depart)} 出發${day.items.length ? `・${fmtT(day.end)} 結束` : ''}`)),
+        day.items.length ? h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, '時間'), h('th', {}, '景點'), h('th', {}, '停留'), h('th', {}, '備註'))), h('tbody', {}, rows))
+          : h('p', { class: 'pr-empty' }, '還沒有安排'),
+        withCost && exps.length ? h('div', { class: 'pr-cost' }, h('b', {}, `當天花費 ${fmtNT(daySpend(d))}`),
+          h('ul', {}, exps.map(([, e]) => h('li', {}, `${e.title || e.cat}　${fmtOrig(e)}（${realName(e.payer)} 付）`)))) : null);
+    }),
+    T.sch.unsched.length ? h('section', { class: 'pr-day' }, h('h2', {}, '待安排'), h('ul', {}, T.sch.unsched.map(([, p]) => h('li', {}, p.name)))) : null,
+    h('p', { class: 'pr-foot' }, '交通時間為估算，實際以導航為準。'));
+  document.body.append(area);
+  const done = () => { area.remove(); window.removeEventListener('afterprint', done); };
+  window.addEventListener('afterprint', done);
+  window.print();
+}
+
+/* ---------- 行前清單（trips/{id}/todos） ---------- */
+const TODO_CATS = ['預訂', '行李', '文件', '其他'];
+function normTodo(t) {
+  if (!t || typeof t.title !== 'string' || !t.title.trim()) return null;
+  return {
+    title: t.title.slice(0, 80), cat: typeof t.cat === 'string' ? t.cat.slice(0, 10) : '其他',
+    assignee: typeof t.assignee === 'string' ? t.assignee : '', due: /^\d{4}-\d{2}-\d{2}$/.test(t.due || '') ? t.due : '',
+    perPerson: !!t.perPerson, done: !!t.done, doneBy: Array.isArray(t.doneBy) ? t.doneBy.filter(x => typeof x === 'string') : [],
+    by: String(t.by || ''), createdAt: +t.createdAt || 0, updatedBy: String(t.updatedBy || ''), updatedAt: +t.updatedAt || 0
+  };
+}
+const todoRef = tid => doc(db, 'trips', T.id, 'todos', tid);
+const todoPeople = () => [...T.trip.members, ...guestIds()].sort((a, b) => personRank(a) - personRank(b));
+function todoDone(t) { return t.perPerson ? todoPeople().every(u => t.doneBy.includes(u)) : t.done; }
+function dueState(t) {
+  if (!t.due || todoDone(t)) return '';
+  const today = isoOf(new Date());
+  if (t.due < today) return 'over';
+  const days = Math.round((new Date(t.due + 'T00:00:00') - new Date(today + 'T00:00:00')) / 86400000);
+  return days <= 3 ? 'soon' : '';
+}
+function saveTodo() {
+  const f = T.todoForm, title = f.title.trim();
+  if (!title) { toast('請填寫要做什麼'); return; }
+  const old = f.id && T.todos.get(f.id);
+  const now = Date.now();
+  const data = {
+    title: title.slice(0, 80), cat: (f.cat.trim() || '其他').slice(0, 10), assignee: f.assignee, due: f.due, perPerson: f.perPerson,
+    done: old ? old.done : false, doneBy: old ? old.doneBy : [], by: old ? old.by : me.uid, createdAt: old ? old.createdAt : now, updatedBy: me.uid, updatedAt: now
+  };
+  const tid = f.id || doc(collection(db, 'trips', T.id, 'todos')).id;
+  T.todos.set(tid, data); T.todoForm = null;
+  setDoc(todoRef(tid), data).catch(e => toast(errMsg(e)));
+  renderAll(true);
+}
+function toggleTodo(tid, who) {
+  const t = T.todos.get(tid); if (!t) return;
+  const patch = { updatedBy: me.uid, updatedAt: Date.now() };
+  if (t.perPerson) {
+    const has = t.doneBy.includes(who);
+    t.doneBy = has ? t.doneBy.filter(x => x !== who) : [...t.doneBy, who];
+    patch.doneBy = has ? arrayRemove(who) : arrayUnion(who);
+  } else { t.done = !t.done; patch.done = t.done; }
+  updateDoc(todoRef(tid), patch).catch(e => toast(errMsg(e)));
+  renderAll(true);
+}
+function deleteTodo(tid) { T.todos.delete(tid); T.todoForm = null; deleteDoc(todoRef(tid)).catch(e => toast(errMsg(e))); renderAll(true); }
+function todoForm() {
+  const f = T.todoForm, editing = !!f.id;
+  const cats = [...new Set([...TODO_CATS, ...[...T.todos.values()].map(t => t.cat)])];
+  const field = (label, el, cls) => h('label', { class: 'field' + (cls ? ' ' + cls : '') }, h('span', {}, label), el);
+  return h('form', { class: 'exp-form todo-form', id: 'todoForm', onsubmit: e => { e.preventDefault(); saveTodo(); } },
+    h('h3', {}, editing ? '修改項目' : '新增項目'),
+    h('div', { class: 'grid' },
+      field('要做什麼', h('input', { id: 'todo-title', maxlength: 80, placeholder: '例如：訂第一晚的民宿', value: f.title, oninput: e => { f.title = e.target.value; } }), 'full'),
+      field('分類', h('input', { id: 'todo-cat', maxlength: 10, list: 'todoCats', value: f.cat, oninput: e => { f.cat = e.target.value; } })),
+      field('截止日', h('input', { id: 'todo-due', type: 'date', value: f.due, onchange: e => { f.due = e.target.value; } })),
+      field('負責人', h('select', { id: 'todo-who', onchange: e => { f.assignee = e.target.value; } },
+        h('option', { value: '', selected: !f.assignee }, '（不指定）'),
+        todoPeople().map(u => h('option', { value: u, selected: u === f.assignee }, shortName(u) + (isGuest(u) ? '（未登入）' : '')))), 'full')),
+    h('label', { class: 'check' }, h('input', { id: 'todo-pp', type: 'checkbox', checked: f.perPerson, onchange: e => { f.perPerson = e.target.checked; } }),
+      '每個人各自打勾（例如「帶身分證」，每人都要做）'),
+    h('datalist', { id: 'todoCats' }, cats.map(c => h('option', { value: c }))),
+    h('div', { class: 'acts' },
+      h('button', { class: 'btn primary', type: 'submit' }, editing ? '儲存' : '新增'),
+      h('button', { class: 'btn', type: 'button', onclick: () => { T.todoForm = null; renderAll(true); } }, '取消'),
+      h('span', { class: 'spacer' }),
+      editing ? h('button', { class: 'btn small ghost danger', type: 'button', onclick: () => deleteTodo(f.id) }, '刪除') : null));
+}
+function todoItem(tid, t) {
+  const done = todoDone(t), ds = dueState(t);
+  const ppl = todoPeople();
+  const head = t.perPerson
+    ? h('span', { class: 'todo-pp' }, `${ppl.filter(u => t.doneBy.includes(u)).length}/${ppl.length}`)
+    : h('input', { type: 'checkbox', class: 'todo-ck', id: 'todo-ck-' + tid, checked: t.done, 'aria-label': (t.done ? '取消完成：' : '完成：') + t.title, onchange: () => toggleTodo(tid) });
+  return h('li', { class: 'todo' + (done ? ' done' : '') + (ds ? ' ' + ds : '') },
+    head,
+    h('div', { class: 'todo-main' },
+      h('button', { type: 'button', class: 'todo-title', title: '修改', onclick: () => { T.todoForm = { id: tid, title: t.title, cat: t.cat, assignee: t.assignee, due: t.due, perPerson: t.perPerson }; renderAll(true); setTimeout(() => { const i = $('#todo-title'); if (i) i.focus(); }, 0); } }, t.title),
+      h('small', {}, [t.assignee ? `負責：${shortName(t.assignee)}` : null,
+        t.due ? `${t.due.slice(5).replace('-', '/')} 前${ds === 'over' ? '（過期了）' : ds === 'soon' ? '（快到了）' : ''}` : null].filter(Boolean).join('・')),
+      t.perPerson ? h('div', { class: 'todo-chips' }, ppl.map(u => {
+        const ok = t.doneBy.includes(u), mine = u === me.uid || isGuest(u);
+        return h('button', { type: 'button', class: 'chip small' + (ok ? ' ok' : ''), 'aria-pressed': String(ok), disabled: !mine,
+          title: mine ? (ok ? '取消打勾' : '打勾') : '只有本人可以打勾', onclick: () => toggleTodo(tid, u) }, (ok ? '✓ ' : '') + shortName(u));
+      })) : null));
+}
+function renderTodo() {
+  const pane = $('#todoPane'); if (!pane) return;
+  const all = [...T.todos.entries()];
+  const left = all.filter(([, t]) => !todoDone(t)).length;
+  const cnt = $('#todoCount'); if (cnt) cnt.textContent = left ? String(left) : '';
+  pane.textContent = '';
+  if (!T.todosLoaded) { pane.append(h('div', { class: 'note' }, '正在讀取清單…')); return; }
+  pane.append(h('section', { class: 'split-sum' },
+    h('div', { class: 'split-total' }, h('span', {}, '行前清單'), h('b', {}, all.length ? `${all.length - left} / ${all.length}` : '0'),
+      h('small', {}, all.length ? (left ? `還有 ${left} 項沒完成` : '全部完成了 🎉') : '出發前要準備的事')),
+    h('button', { class: 'btn primary', type: 'button', onclick: () => { T.todoForm = { id: null, title: '', cat: '預訂', assignee: '', due: '', perPerson: false }; renderAll(true); setTimeout(() => { const i = $('#todo-title'); if (i) i.focus(); }, 0); } }, '＋ 新增')));
+  if (T.todoForm) pane.append(todoForm());
+  if (!all.length) { pane.append(h('div', { class: 'note' }, '例如：訂民宿、租車、買門票、帶身分證、充電線。「帶身分證」這種每個人都要做的，可以勾選「每個人各自打勾」。')); return; }
+  const cats = [...new Set(all.map(([, t]) => t.cat))].sort((a, b) => (TODO_CATS.indexOf(a) + 1 || 99) - (TODO_CATS.indexOf(b) + 1 || 99));
+  for (const c of cats) {
+    const items = all.filter(([, t]) => t.cat === c).sort((a, b) =>
+      todoDone(a[1]) - todoDone(b[1]) || (a[1].due || '9999') .localeCompare(b[1].due || '9999') || a[1].createdAt - b[1].createdAt);
+    const n = items.filter(([, t]) => !todoDone(t)).length;
+    pane.append(h('h2', { class: 'section-h' }, c, h('small', { class: 'muted' }, n ? ` 還有 ${n} 項` : ' 完成')),
+      h('ul', { class: 'todos' }, items.map(([tid, t]) => todoItem(tid, t))));
+  }
+}
+
+/* ---------- 投票＋留言 ---------- */
+function toggleVote(pid) {
+  const cur = T.votes.get(pid) || [], has = cur.includes(me.uid);
+  T.votes.set(pid, has ? cur.filter(u => u !== me.uid) : [...cur, me.uid]);
+  setDoc(doc(db, 'trips', T.id, 'votes', pid), { uids: has ? arrayRemove(me.uid) : arrayUnion(me.uid) }, { merge: true }).catch(e => toast(errMsg(e)));
+  renderAll(true);
+}
+function voteLine(pid) {
+  const v = T.votes.get(pid) || [];
+  return h('div', { class: 'vote-line' },
+    h('button', { type: 'button', class: 'btn small' + (v.includes(me.uid) ? ' mint' : ''), 'aria-pressed': String(v.includes(me.uid)), onclick: () => toggleVote(pid) },
+      v.includes(me.uid) ? '👍 我想去（按一下取消）' : '👍 我想去'),
+    h('span', { class: 'muted' }, v.length ? `${v.length} 人想去：${v.map(nameOf).join('、')}` : '還沒有人投票'));
+}
+const commentsOf = pid => [...T.comments.entries()].filter(([, c]) => c.placeId === pid).sort((a, b) => a[1].createdAt - b[1].createdAt);
+function commentBox(pid) {
+  const list = commentsOf(pid);
+  const ta = h('textarea', { id: 'cm-' + pid, class: 'inp', maxlength: 500, rows: 2, placeholder: '留言，例如：這家要先訂位', 'aria-label': '留言',
+    onkeydown: e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); } } });
+  function send() {
+    const text = ta.value.trim(); if (!text) return;
+    const ref = doc(collection(db, 'trips', T.id, 'comments'));
+    const data = { placeId: pid, text: text.slice(0, 500), by: me.uid, createdAt: Date.now() };
+    T.comments.set(ref.id, data); ta.value = '';
+    setDoc(ref, data).catch(e => toast(errMsg(e)));
+    renderAll(true);
+  }
+  return h('div', { class: 'comments' },
+    h('h4', {}, `留言（${list.length}）`),
+    list.length ? h('ul', {}, list.map(([cid, c]) => h('li', {},
+      h('div', { class: 'cm-head' }, h('b', {}, nameOf(c.by)), h('small', {}, fmtWhen(c.createdAt)),
+        c.by === me.uid || T.trip.owner === me.uid ? h('button', { type: 'button', class: 'linkish danger', 'aria-label': '刪除這則留言',
+          onclick: () => { T.comments.delete(cid); deleteDoc(doc(db, 'trips', T.id, 'comments', cid)).catch(e => toast(errMsg(e))); renderAll(true); } }, '刪除') : null),
+      h('p', {}, c.text)))) : null,
+    h('div', { class: 'cm-new' }, ta, h('button', { type: 'button', class: 'btn small primary', onclick: send }, '送出')));
+}
+
+/* ---------- 唯讀分享連結（public/{代號}：整理過的公開版本，不含明細） ---------- */
+function randomId(n = 20) {
+  const abc = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+  const a = new Uint8Array(n); crypto.getRandomValues(a);
+  return [...a].map(x => abc[x % abc.length]).join('');
+}
+const publicUrl = id => location.href.split('#')[0] + '#/view/' + id;
+const r5 = x => Math.round(x * 1e5) / 1e5;
+function thin(pts, max) { if (pts.length <= max) return pts; const step = (pts.length - 1) / (max - 1); return Array.from({ length: max }, (_, i) => pts[Math.round(i * step)]); }
+// 公開版本的內容：只有行程、時間、路線、每天和整趟的花費總額
+function publicSnapshot() {
+  const days = T.sch.days.map(day => ({
+    d: day.d, date: dayDate(day.d), mode: day.mode, depart: day.depart, end: day.end, travel: day.travel, dist: Math.round(day.dist * 10) / 10,
+    spend: Math.round(daySpend(day.d)),
+    start: day.start && day.items.length ? { name: day.start.p.name, lat: r5(day.start.p.lat), lng: r5(day.start.p.lng) } : null,
+    items: day.items.map(it => ({ name: it.p.name, address: it.p.address, cat: it.p.cat, lat: r5(it.p.lat), lng: r5(it.p.lng), arrive: it.arrive, stay: it.p.stay,
+      leg: it.leg ? { min: it.leg.min, km: Math.round(it.leg.km * 10) / 10, walk: !!it.leg.walkOnly } : null })),
+    geom: day.route && !day.route.error ? thin(day.route.geom, 200).map(([a, b]) => [r5(a), r5(b)]) : null
+  }));
+  return {
+    title: T.trip.title, startDate: T.trip.startDate, days: T.trip.days, total: Math.round([...Array(T.trip.days + 1)].reduce((s, _, i) => s + daySpend(i), 0)),
+    plan: days, unsched: T.sch.unsched.map(([, p]) => ({ name: p.name, cat: p.cat, lat: r5(p.lat), lng: r5(p.lng) }))
+  };
+}
+function schedulePublish() {
+  if (!T || !T.trip.publicId || !T.placesLoaded || !T.expensesLoaded) return;
+  clearTimeout(T.pubTimer);
+  T.pubTimer = setTimeout(publishNow, 4000);
+}
+async function publishNow() {
+  if (!T || !T.trip.publicId) return;
+  const snap = publicSnapshot(), key = JSON.stringify(snap);
+  if (key === T.pubLast) return;
+  T.pubLast = key;
+  try { await setDoc(doc(db, 'public', T.trip.publicId), { ...snap, tripId: T.id, by: me.uid, updatedAt: Date.now() }); }
+  catch (e) { if (T) { T.pubLast = ''; toast('唯讀連結沒有更新：' + errMsg(e)); } }
+}
+async function enablePublic() {
+  const id = randomId();
+  T.pubLast = '';
+  writeTrip({ publicId: id });
+  await publishNow();
+  // 等寫入完成後才複製的話，瀏覽器可能已經不算「使用者剛按了按鈕」而拒絕，所以只提示，讓使用者自己按「複製」
+  if (T) toast('已產生唯讀連結，按「複製」傳給家人朋友');
+}
+function disablePublic() {
+  const id = T.trip.publicId; if (!id) return;
+  T.pubLast = ''; clearTimeout(T.pubTimer);
+  deleteDoc(doc(db, 'public', id)).catch(e => toast(errMsg(e)));
+  writeTrip({ publicId: '' });
+  toast('已停止分享，舊的唯讀連結打不開了');
+}
+function publicBox() {
+  const id = T.trip.publicId;
+  return h('div', { class: 'pub-box' },
+    h('b', {}, '唯讀分享連結'),
+    h('p', { class: 'credit' }, '給家人朋友看行程用：對方不用登入，只能看不能改。看得到景點、時間、路線、每天和整趟花費總額；看不到每筆支出、誰付錢、誰欠誰、收據、景點備註、留言和清單。行程有修改時，開著這個網站的成員會自動更新公開版本。'),
+    id ? h('div', { class: 'rate-add' },
+      h('input', { id: 'pubUrl', class: 'inp', readonly: true, value: publicUrl(id), 'aria-label': '唯讀連結', onfocus: e => e.target.select() }),
+      h('button', { type: 'button', class: 'btn small', onclick: () => copyToClipboard(publicUrl(id), '已複製唯讀連結') }, '複製'),
+      h('a', { class: 'btn small', href: publicUrl(id), target: '_blank', rel: 'noopener' }, '預覽'),
+      h('button', { type: 'button', class: 'btn small ghost danger', onclick: disablePublic }, '停止分享'))
+      : h('button', { type: 'button', class: 'btn small', onclick: enablePublic }, '產生唯讀連結'));
+}
+
+/* ---------- 唯讀頁面（不用登入） ---------- */
+function viewPublic(pid) {
+  const info = h('div', { class: 'pub-head' }, h('p', { class: 'muted' }, '載入中…'));
+  const list = h('div', { class: 'pub-days' });
+  mount(h('div', { class: 'wrap pub', style: 'max-width:1200px' },
+    h('header', { class: 'topbar' }, h('span', { class: 'logo' }, h('b', {}, '環島共筆')), h('span', { class: 'pill' }, '唯讀'), h('span', { class: 'spacer' }),
+      me ? h('a', { class: 'btn small ghost', href: '#/' }, '我的行程') : null),
+    info, h('div', { id: 'pubMap', class: 'pub-map' }), list,
+    h('p', { class: 'credit' }, '這是唯讀版本，交通時間為估算，實際以導航為準。底圖：內政部國土測繪中心。')));
+  map = L.map('pubMap', { zoomControl: true, attributionControl: true }).setView([23.75, 120.95], 7);
+  L.tileLayer('https://wmts.nlsc.gov.tw/wmts/EMAP/default/GoogleMapsCompatible/{z}/{y}/{x}', { maxZoom: 19, minZoom: 6, attribution: '底圖：<a href="https://maps.nlsc.gov.tw/" target="_blank" rel="noopener">內政部國土測繪中心</a>' }).addTo(map);
+  const layer = L.layerGroup().addTo(map);
+  let fitted = false;
+  subs.push(onSnapshot(doc(db, 'public', pid), snap => {
+    info.textContent = ''; list.textContent = ''; layer.clearLayers();
+    if (!snap.exists()) {
+      info.append(h('h1', {}, '這個連結已經停止分享'), h('p', { class: 'muted' }, '可能是行程的成員停止了分享，或連結打錯了。請向傳連結給你的人要新的連結。'));
+      return;
+    }
+    const v = snap.data();
+    document.title = (v.title || '行程') + '・環島共筆（唯讀）';
+    const plan = Array.isArray(v.plan) ? v.plan : [];
+    info.append(h('h1', {}, v.title || '未命名行程'),
+      h('p', { class: 'muted' }, [v.startDate ? `${v.startDate.replace(/-/g, '/')} 出發` : '日期未定', `${v.days || plan.length} 天`, v.total ? `花費總額 NT$${(+v.total).toLocaleString('zh-TW')}` : null, v.updatedAt ? `更新於 ${fmtWhen(v.updatedAt)}` : null].filter(Boolean).join('・')));
+    const pts = [];
+    for (const day of plan) {
+      const color = dayColor(day.d);
+      const line = day.geom || [...(day.start ? [[day.start.lat, day.start.lng]] : []), ...(day.items || []).map(it => [it.lat, it.lng])];
+      if (line.length >= 2) {
+        L.polyline(line, { color: '#fff', weight: 9, opacity: .9, interactive: false }).addTo(layer);
+        L.polyline(line, { color, weight: 5, opacity: .95, dashArray: day.geom && day.mode !== 'transit' ? null : '2 10', interactive: false }).addTo(layer);
+      }
+      (day.items || []).forEach((it, i) => {
+        pts.push([it.lat, it.lng]);
+        L.marker([it.lat, it.lng], { icon: pinIcon(color, it.cat, i + 1, ''), title: it.name, keyboard: false }).bindTooltip(`第 ${day.d} 天 ${i + 1}. ${esc(it.name)}`).addTo(layer);
+      });
+      list.append(h('section', { class: 'day', style: `--dc:${color}` },
+        h('div', { class: 'day-head' }, h('span', { class: 'day-title' }, h('span', { class: 'sw' }), `第 ${day.d} 天`, day.date ? h('small', {}, day.date) : null),
+          h('div', { class: 'day-sum' }, (day.items || []).length ? `${day.items.length} 站・${MODES[day.mode] || ''}・${fmtT(day.depart)}–${fmtT(day.end)}` : '還沒有安排', day.spend ? h('b', { class: 'pub-spend' }, `花費 NT$${(+day.spend).toLocaleString('zh-TW')}`) : null)),
+        h('ul', { class: 'stops' },
+          day.start ? h('li', { class: 'start-stop' }, h('span', { class: 'num start-ic', 'aria-hidden': 'true' }, '🏨'), h('span', { class: 'time' }, fmtT(day.depart)), h('span', { class: 'start-name' }, h('b', {}, `從「${day.start.name}」出發`))) : null,
+          (day.items || []).map((it, i) => [
+            it.leg ? h('li', { class: 'leg' }, h('span', {}, `${it.leg.walk ? '步行' : MODES[day.mode] || ''} ${fmtDur(it.leg.min)}・${fmtKm(it.leg.km)}`)) : null,
+            h('li', { class: 'stop' }, h('div', { class: 'stop-row pub-row' },
+              h('span', { class: 'num', html: ICONS[it.cat] || ICONS['自訂'] }), h('span', { class: 'time' }, fmtT(it.arrive)),
+              h('button', { type: 'button', class: 'stop-name', onclick: () => { map.setView([it.lat, it.lng], 15); document.getElementById('pubMap').scrollIntoView({ behavior: 'smooth', block: 'center' }); } },
+                h('b', {}, `${i + 1}. ${it.name}`), h('span', {}, [it.stay ? `停留 ${fmtDur(it.stay)}` : null, it.address].filter(Boolean).join('・')))))]))));
+    }
+    if (Array.isArray(v.unsched) && v.unsched.length) list.append(h('section', { class: 'day', style: `--dc:${UNSCHED}` },
+      h('div', { class: 'day-head' }, h('span', { class: 'day-title' }, h('span', { class: 'sw' }), '還沒排進哪一天')),
+      h('ul', { class: 'pub-uns' }, v.unsched.map(u => h('li', {}, u.name)))));
+    if (!fitted && pts.length) { fitted = true; pts.length === 1 ? map.setView(pts[0], 14) : map.fitBounds(pts, { padding: [40, 40], maxZoom: 15 }); }
+  }, () => { info.textContent = ''; info.append(h('h1', {}, '打不開這個連結'), h('p', { class: 'muted' }, '可能是連結已經停止分享，或網路有問題。')); }));
 }
 
 /* ---------- 拖曳景點換天／換順序（滑鼠和手指都可以） ---------- */
@@ -1912,7 +2642,7 @@ function renderCal() {
 function renderCalBody(el) {
   const n = T.trip.days;
   if (typeof T.calDay === 'number' && T.calDay > n) T.calDay = null;
-  if (T.calDay === 'all') { renderCalAll(el); return; }
+  if (T.calDay === 'all') { renderCalAll(el); el.append(wxCredit()); return; }
   if (T.calDay) { renderCalDay(el, T.calDay); return; }
   const total = [...Array(n)].reduce((s, _, i) => s + daySpend(i + 1), 0), undated = daySpend(0);
   el.append(h('div', { class: 'cal-head' },
@@ -1920,6 +2650,7 @@ function renderCalBody(el) {
     h('span', { class: 'muted' }, `${n} 天・${T.places.size} 個地點・花費 ${fmtNT(total + undated)}${undated ? `（不分天 ${fmtNT(undated)}）` : ''}`),
     h('span', { class: 'spacer' }),
     allBtn(),
+    h('button', { type: 'button', class: 'btn small', onclick: exportICS }, '加到手機行事曆'),
     h('label', { class: 'cal-start' }, '出發日', h('input', { id: 'calStart', type: 'date', class: 'inp', value: T.trip.startDate, onchange: e => writeTrip({ startDate: e.target.value }) }))));
   if (!T.trip.startDate) {
     el.append(h('div', { class: 'note' }, '設定出發日後，會用月曆顯示每一天。'));
@@ -1944,6 +2675,7 @@ function renderCalBody(el) {
     }
     el.append(h('section', { class: 'cal-month' }, h('h3', {}, `${m.getFullYear()} 年 ${m.getMonth() + 1} 月`), grid));
   }
+  el.append(wxCredit());
 }
 
 /* ---------- share / export ---------- */
@@ -1965,7 +2697,7 @@ function tripText() {
       lines.push(`${fmtT(it.arrive)} ${it.p.name}　停留 ${fmtDur(it.p.stay)}`);
       if (it.p.note) lines.push('　　備註：' + it.p.note.replace(/\n/g, ' '));
     }
-    if (day.items.length >= 2) lines.push('　導航：' + gmapsUrl(day));
+    if (day.pts.length >= 2) lines.push('　導航：' + gmapsUrl(day));
     lines.push('');
   }
   if (T.sch.unsched.length) { lines.push('【待安排】'); T.sch.unsched.forEach(([, p]) => lines.push('・' + p.name)); lines.push(''); }
@@ -1977,7 +2709,7 @@ function download(kind) {
   const base = T.trip.title.replace(/[\\/:*?"<>|]/g, '').trim() || '行程';
   const data = kind === 'json'
     ? JSON.stringify({ format: 'taiwan-trip-plan', version: 2, exportedAt: new Date().toISOString(),
-        trip: { title: T.trip.title, startDate: T.trip.startDate, days: T.trip.days, startTime: T.trip.startTime, dayModes: T.trip.dayModes, rates: T.trip.rates },
+        trip: { title: T.trip.title, startDate: T.trip.startDate, days: T.trip.days, startTime: T.trip.startTime, dayModes: T.trip.dayModes, rates: T.trip.rates, budget: T.trip.budget },
         places: [...T.places.values()].map(({ by, ...p }) => p),
         expenses: [...T.expenses.values()].map(({ by, payer, parts, receipts, ...e }) => ({ ...e, receiptCount: receipts.length, payer: realName(payer), parts: Object.fromEntries(Object.entries(parts).map(([u, v]) => [realName(u), v])) })) }, null, 2)
     : tripText();

@@ -43,6 +43,40 @@ export function balances(expenses, rates, uids = []) {
   return { rows, total, missing: [...missing] };
 }
 
+// 每個人「花了」多少（只算支出、不算還款）：用在個人預算
+export function personSpend(expenses, rates) {
+  const out = new Map();
+  for (const e of expenses) {
+    if (e.kind === 'transfer') continue;
+    const sh = expenseShares(e, rates);
+    if (sh) for (const [uid, v] of sh) out.set(uid, (out.get(uid) || 0) + v);
+  }
+  return out;
+}
+
+// 預算狀態；沒設預算回傳 null
+export function budgetStatus(spent, budget) {
+  const b = +budget;
+  if (!(b > 0)) return null;
+  return { budget: b, spent, left: b - spent, over: spent > b + 0.5, pct: spent / b };
+}
+
+// 匯率 API 回傳「1 台幣 = 多少外幣」，換成「1 外幣 = 多少台幣」，取 4 位有效數字
+export function twdPer(rateFromTWD) {
+  const r = +rateFromTWD;
+  if (!(r > 0) || !isFinite(r)) return null;
+  return +(1 / r).toPrecision(4);
+}
+
+// CSV：每格加引號、引號重複一次；開頭加 BOM，Excel 才不會把中文變亂碼
+export function toCSV(rows) {
+  const cell = v => {
+    const s = v == null ? '' : String(v);
+    return /[",\n\r]/.test(s) || /^[=+\-@]/.test(s) ? '"' + (/^[=+\-@]/.test(s) ? "'" : '') + s.replace(/"/g, '""') + '"' : s;
+  };
+  return '﻿' + rows.map(r => r.map(cell).join(',')).join('\r\n');
+}
+
 // 最少轉帳：最大的債務人先還給最大的債權人，最多 n−1 筆。金額以「元」為單位取整數，差 1 元以內視為結清。
 export function settle(rows) {
   const cred = [], debt = [];
